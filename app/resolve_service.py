@@ -1,10 +1,10 @@
 """Private resolution agent service. Plan preparation never executes a write."""
 import asyncio
 
-from app.models import ResolveDecision, ResolveRequest
+from app.domain.models import ResolveDecision, ResolveRequest
 from app.service import request_context, service_app
-from app.triage import catalog_entry, pipeline_for_dag
-from app.worker import ConflictError
+from app.integrations.catalog import catalog_entry, pipeline_for_dag
+from app.storage.worker import ConflictError
 
 
 def create_app(*, worker=None, adapter=None, runner=None):

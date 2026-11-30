@@ -9,9 +9,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.airflow_worker import AirflowWorker
+from app.workflows.events import AirflowWorker
 from app.config import Settings
-from app.models import PipelineEvent, ResolveDecision, ResolveRequest, TriageDecision
+from app.domain.models import PipelineEvent, ResolveDecision, ResolveRequest, TriageDecision
 from app.service import incident_view, local_client, request_context, resolver_url, service_app
 
 

@@ -7,13 +7,13 @@ from uuid import uuid4
 
 import httpx
 
-from app.airflow import AirflowAdapter, AirflowEvidenceError
-from app.airflow_worker import AirflowWorker
+from app.integrations.airflow import AirflowAdapter, AirflowEvidenceError
+from app.workflows.events import AirflowWorker
 from app.config import Settings
-from app.observability import configure_tracing
-from app.models import TriageDecision
-from app.store import Store
-from app.worker import Worker
+from app.observability.tracing import configure_tracing
+from app.domain.models import TriageDecision
+from app.storage.database import Store
+from app.storage.worker import Worker
 
 
 class HTTPInvestigator:

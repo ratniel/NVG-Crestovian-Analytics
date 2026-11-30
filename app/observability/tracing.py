@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from opentelemetry import trace
 
-from app.redaction import redact
+from app.observability.redaction import redact
 
 
 def sanitized(value, secrets=()):

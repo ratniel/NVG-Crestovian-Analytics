@@ -1,29 +1,20 @@
 """Shared service state and local HTTP boundaries."""
 import ipaddress
-import os
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from app.agent_runtime import AgentRunner
-from app.airflow import AirflowAdapter, AirflowEvidenceError
-from app.airflow_worker import AirflowWorker
+from app.agents.runtime import AgentRunner
+from app.integrations.airflow import AirflowAdapter, AirflowEvidenceError
+from app.integrations.service_clients import resolver_url
+from app.workflows.events import AirflowWorker
 from app.config import Settings
-from app.models import ActionTarget, TriageDecision
-from app.observability import configure_tracing
-from app.redaction import redact
-from app.store import Store
-from app.worker import ConflictError, Worker
-
-
-def resolver_url(value=None):
-    value = value or os.getenv('RESOLUTION_SERVICE_URL', 'http://127.0.0.1:8001')
-    parsed = urlsplit(value)
-    if parsed.scheme != 'http' or parsed.hostname not in {'localhost', '127.0.0.1', '::1', 'resolver'} or parsed.port != 8001 or parsed.path not in {'', '/'} or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError('The resolution service must use the local private resolver endpoint')
-    return value.rstrip('/')
+from app.domain.models import ActionTarget, TriageDecision
+from app.observability.tracing import configure_tracing
+from app.observability.redaction import redact
+from app.storage.database import Store
+from app.storage.worker import ConflictError, Worker
 
 
 def request_context(worker, request):

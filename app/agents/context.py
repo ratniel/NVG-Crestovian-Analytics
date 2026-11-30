@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from app.config import CONTEXT_EVIDENCE_CHAR_LIMIT, CONTEXT_SOURCE_CHAR_LIMIT
+from app.observability.redaction import redact
+
+
+AgentName = Literal["triage", "resolve"]
+EvidenceAuthority = Literal["verified", "reported", "derived", "sample"]
+AssessmentStatus = Literal["completed", "stopped"]
+
+_TRIAGE_ONLY_KEYS = {
+    "triage",
+    "triage_assessment",
+    "triage_decision",
+    "triage_action",
+    "triage_reasoning",
+    "triage_confidence",
+    "triage_cause",
+    "triage_selected_action",
+    "triage_inferred_cause",
+    "selected_action",
+}
+_SECRET_KEYS = {
+    "api_key",
+    "authorization",
+    "password",
+    "secret",
+    "token",
+    "credentials",
+}
+
+
+class InvestigationIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    incident_id: str = Field(min_length=1)
+    investigation_id: str = Field(min_length=1)
+    agent: AgentName
+    request_id: str | None = None
+
+
+class EvidenceItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    reference: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+    observed_at: AwareDatetime | None = None
+    available: bool
+    authority: EvidenceAuthority
+    data: Any = None
+    truncated: bool = False
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def unavailable_evidence_has_error(self):
+        if not self.available and not self.error:
+            raise ValueError("Unavailable evidence requires a sanitized error")
+        return self
+
+
+class AssessmentIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    assessment_id: str = Field(min_length=1)
+    incident_id: str = Field(min_length=1)
+    investigation_id: str = Field(min_length=1)
+    call_id: str | None = None
+
+
+class StoredAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    identity: AssessmentIdentity
+    agent: AgentName
+    target: dict[str, Any]
+    investigation_status: AssessmentStatus
+    action: Literal["retry", "skip", "escalate"]
+    reasoning: str = Field(min_length=1)
+    confidence: Literal["high", "medium", "low"]
+    cause: str | None = None
+    evidence_refs: list[str] = Field(default_factory=list)
+    missing_evidence: list[str] = Field(default_factory=list)
+    investigation_question: str | None = None
+    stop_reason: str | None = None
+
+    @model_validator(mode="after")
+    def reasoning_is_bounded(self):
+        sentences = [part.strip() for part in self.reasoning.split(".") if part.strip()]
+        sentence_limit = 3 if self.agent == "triage" else 5
+        if len(sentences) > sentence_limit:
+            raise ValueError("Assessment reasoning exceeds its sentence limit")
+        if any(len(sentence.split()) > 12 for sentence in sentences):
+            raise ValueError("Assessment reasoning sentence exceeds 12 words")
+        return self
+
+
+class InvestigationContext(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    identity: InvestigationIdentity
+    target: dict[str, Any] | None = None
+    catalog: dict[str, Any] | None = None
+    original_observation: dict[str, Any] | None = None
+    attempt_history: list[dict[str, Any]] = Field(default_factory=list)
+    prior_run_history: list[dict[str, Any]] = Field(default_factory=list, max_length=7)
+    fresh_state: dict[str, Any] | None = None
+    remaining_requests: int = Field(ge=0)
+    truncated_sections: list[str] = Field(default_factory=list)
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    investigation_question: str | None = None
+    configuration: dict[str, Any] = Field(default_factory=dict)
+    gathered_facts: list[EvidenceItem] = Field(default_factory=list)
+    reviewer_feedback: str | None = None
+    previous_resolution: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def resolution_context_is_independent(self):
+        if self.identity.agent == "resolve":
+            if _contains_triage_conclusion(self.model_dump(mode="python")):
+                raise ValueError("Resolution context contains triage conclusions")
+            if not _resolution_configuration_is_allowed(self.target, self.configuration):
+                raise ValueError("Resolution context contains configuration outside its allowlist")
+        return self
+
+
+def build_initial_context(
+    *,
+    identity: InvestigationIdentity,
+    target: Any = None,
+    catalog: Any = None,
+    original_observation: Any = None,
+    attempt_history: list[Any] | None = None,
+    prior_run_history: list[Any] | None = None,
+    fresh_state: Any = None,
+    remaining_requests: int,
+    evidence: list[EvidenceItem] | None = None,
+    investigation_question: str | None = None,
+    configuration: Any = None,
+    gathered_facts: list[EvidenceItem] | None = None,
+    reviewer_feedback: str | None = None,
+    previous_resolution: Any = None,
+) -> InvestigationContext:
+    """Build one factual, bounded context for an investigation."""
+    source = {
+        "target": target,
+        "catalog": catalog,
+        "original_observation": original_observation,
+        "attempt_history": attempt_history or [],
+        "prior_run_history": (prior_run_history or [])[:7],
+        "fresh_state": fresh_state,
+        "remaining_requests": remaining_requests,
+        "evidence": evidence or [],
+        "investigation_question": investigation_question,
+        "configuration": configuration or {},
+        "gathered_facts": gathered_facts or [],
+        "reviewer_feedback": reviewer_feedback,
+        "previous_resolution": previous_resolution,
+    }
+    if identity.agent == "resolve":
+        source = _filter_resolution_context(source)
+    plain_source = redact({key: _plain(value) for key, value in source.items()})
+    truncated_sections = []
+    for section in (
+        "catalog",
+        "original_observation",
+        "attempt_history",
+        "prior_run_history",
+        "fresh_state",
+        "configuration",
+        "investigation_question",
+        "reviewer_feedback",
+        "previous_resolution",
+    ):
+        plain_source[section], truncated = _truncate_strings(
+            plain_source[section], CONTEXT_SOURCE_CHAR_LIMIT
+        )
+        if truncated:
+            truncated_sections.append(section)
+    plain_source["evidence"], evidence_truncated = _bound_evidence_list(
+        plain_source["evidence"]
+    )
+    plain_source["gathered_facts"], facts_truncated = _bound_evidence_list(
+        plain_source["gathered_facts"]
+    )
+    if evidence_truncated:
+        truncated_sections.append("evidence")
+    if facts_truncated:
+        truncated_sections.append("gathered_facts")
+    plain_source["truncated_sections"] = truncated_sections
+    return InvestigationContext.model_validate({"identity": identity, **plain_source})
+
+
+def register_initial_evidence(
+    *,
+    reference: str,
+    source: str,
+    data: Any = None,
+    observed_at: datetime | None = None,
+    available: bool = True,
+    authority: EvidenceAuthority = "verified",
+    truncated: bool = False,
+    error: str | None = None,
+) -> EvidenceItem:
+    """Create a citable evidence record for facts supplied before model use."""
+    return EvidenceItem(
+        reference=reference,
+        source=source,
+        data=data,
+        observed_at=observed_at,
+        available=available,
+        authority=authority,
+        truncated=truncated,
+        error=error,
+    )
+
+
+def _filter_resolution_context(source: dict[str, Any]) -> dict[str, Any]:
+    allowed = {
+        "target",
+        "catalog",
+        "original_observation",
+        "attempt_history",
+        "prior_run_history",
+        "fresh_state",
+        "remaining_requests",
+        "evidence",
+        "investigation_question",
+        "configuration",
+        "gathered_facts",
+        "reviewer_feedback",
+        "previous_resolution",
+    }
+    filtered = {key: value for key, value in source.items() if key in allowed}
+    filtered = _remove_keys(filtered, _SECRET_KEYS)
+    filtered = _remove_keys(filtered, _TRIAGE_ONLY_KEYS)
+    filtered["configuration"] = _allowlisted_configuration(
+        filtered.get("target"), filtered.get("configuration")
+    )
+    return filtered
+
+
+def _allowlisted_configuration(target: Any, configuration: Any) -> dict[str, Any]:
+    if not isinstance(target, dict) or target.get("pipeline_id") != "pl_web_analytics":
+        return {}
+    if not isinstance(configuration, dict):
+        return {}
+    setting = configuration.get("web_analytics_user_column")
+    if not isinstance(setting, dict):
+        return {}
+    return {"web_analytics_user_column": _remove_keys(setting, _SECRET_KEYS)}
+
+
+def _resolution_configuration_is_allowed(target: Any, configuration: dict[str, Any]) -> bool:
+    return configuration == _allowlisted_configuration(target, configuration)
+
+
+def _remove_keys(value: Any, excluded: set[str]) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _remove_keys(item, excluded)
+            for key, item in value.items()
+            if not _is_excluded_key(key, excluded)
+        }
+    if isinstance(value, list):
+        return [_remove_keys(item, excluded) for item in value]
+    return value
+
+
+def _contains_triage_conclusion(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_is_excluded_key(key, _TRIAGE_ONLY_KEYS) for key in value) or any(
+            _contains_triage_conclusion(item) for item in value.values()
+        )
+    if isinstance(value, list):
+        return any(_contains_triage_conclusion(item) for item in value)
+    return False
+
+
+def _is_excluded_key(key: str, excluded: set[str]) -> bool:
+    normalized = key.lower()
+    if normalized in excluded:
+        return True
+    if excluded is _SECRET_KEYS:
+        return any(term in normalized for term in excluded)
+    return False
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    return value
+
+
+def _truncate_strings(value: Any, limit: int) -> tuple[Any, bool]:
+    if isinstance(value, str) and len(value) > limit:
+        return value[:limit] + " [truncated]", True
+    if isinstance(value, dict):
+        clipped = {}
+        was_truncated = False
+        for key, item in value.items():
+            clipped[key], item_truncated = _truncate_strings(item, limit)
+            was_truncated = was_truncated or item_truncated
+        return clipped, was_truncated
+    if isinstance(value, list):
+        clipped = []
+        was_truncated = False
+        for item in value:
+            clipped_item, item_truncated = _truncate_strings(item, limit)
+            clipped.append(clipped_item)
+            was_truncated = was_truncated or item_truncated
+        return clipped, was_truncated
+    return value, False
+
+
+def _bound_evidence_list(items: list[Any]) -> tuple[list[Any], bool]:
+    bounded = []
+    any_truncated = False
+    for item in items:
+        if not isinstance(item, dict):
+            bounded.append(item)
+            continue
+        encoded = json.dumps(item.get("data"), ensure_ascii=False, separators=(",", ":"))
+        if len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) <= CONTEXT_EVIDENCE_CHAR_LIMIT:
+            bounded.append(item)
+            continue
+        excerpt = encoded[:2500] + " [truncated]"
+        bounded.append({**item, "data": {"excerpt": excerpt}, "truncated": True})
+        any_truncated = True
+    return bounded, any_truncated

@@ -14,9 +14,9 @@ import xml.etree.ElementTree as ET
 import httpx
 from fastapi.testclient import TestClient
 
-from app.agent_runtime import AgentRunner, ModelSettings
+from app.agents.runtime import AgentRunner, ModelSettings
 from app.main import create_app
-from app.store import Store
+from app.storage.database import Store
 from app.worker import Worker
 
 

@@ -3,14 +3,23 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 
+TRIAGE_REQUEST_LIMIT = 3
+RESOLUTION_REQUEST_LIMIT = 5
+TRIAGE_READ_LIMIT = TRIAGE_REQUEST_LIMIT - 1
+RESOLUTION_READ_LIMIT = RESOLUTION_REQUEST_LIMIT - 1
+DAILY_MODEL_BUDGET_USD = Decimal("3.00")
+CONTEXT_SOURCE_CHAR_LIMIT = 4000
+CONTEXT_EVIDENCE_CHAR_LIMIT = 6000
+MODEL_INPUT_BYTE_LIMIT = 24000
+MODEL_OUTPUT_TOKEN_LIMIT = 2048
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str = "postgresql://airflow:airflow@localhost:5432/airflow"
     database_schema: str = "pipeline_app"
-    daily_budget: Decimal = Decimal("3.00")
+    daily_budget: Decimal = DAILY_MODEL_BUDGET_USD
     dashboard_poll_interval_ms: int = 2000
-    model_request_limit: int = 4
-    tool_call_limit: int = 8
     investigation_timeout: int = 120
 
     @classmethod
@@ -18,10 +27,8 @@ class Settings:
         settings = cls(
             database_url=os.getenv("DATABASE_URL", cls.database_url),
             database_schema=os.getenv("DATABASE_SCHEMA", cls.database_schema),
-            daily_budget=Decimal(os.getenv("DAILY_MODEL_BUDGET_USD", "3.00")),
+            daily_budget=Decimal(os.getenv("DAILY_MODEL_BUDGET_USD", str(DAILY_MODEL_BUDGET_USD))),
             dashboard_poll_interval_ms=int(os.getenv("DASHBOARD_POLL_INTERVAL_MS", "2000")),
-            model_request_limit=int(os.getenv("MODEL_REQUEST_LIMIT", "4")),
-            tool_call_limit=int(os.getenv("TOOL_CALL_LIMIT", "8")),
             investigation_timeout=int(os.getenv("INVESTIGATION_TIMEOUT", "120")),
         )
         if not settings.daily_budget.is_finite() or settings.daily_budget < 0:

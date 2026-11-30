@@ -1,0 +1,122 @@
+from datetime import datetime, timezone
+
+import pytest
+
+from app.agents.context import (
+    EvidenceItem,
+    AssessmentIdentity,
+    InvestigationIdentity,
+    StoredAssessment,
+    build_initial_context,
+    register_initial_evidence,
+)
+
+
+def test_resolution_context_removes_nested_triage_conclusions_and_credentials():
+    identity = InvestigationIdentity(
+        incident_id="incident-1",
+        investigation_id="investigation-2",
+        request_id="request-2",
+        agent="resolve",
+    )
+    context = build_initial_context(
+        identity=identity,
+        target={"pipeline_id": "pl_web_analytics", "dag_id": "web_analytics"},
+        configuration={
+            "web_analytics_user_column": {"exists": True, "value": "user_id", "token": "hidden"},
+            "database_password": "hidden",
+        },
+        previous_resolution={
+            "triage": {"action": "skip", "reasoning": "secret conclusion", "cause": "secret cause"},
+            "plan": {"status": "rejected", "operation_results": [{"status": "no_change"}]},
+        },
+        remaining_requests=5,
+    )
+
+    serialized = context.model_dump(mode="json")
+    assert "triage" not in serialized["previous_resolution"]
+    assert "secret conclusion" not in str(serialized)
+    assert "token" not in serialized["configuration"]["web_analytics_user_column"]
+    assert serialized["configuration"]["web_analytics_user_column"]["value"] == "user_id"
+
+
+def test_initial_evidence_records_source_time_and_unavailability():
+    observed_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    evidence = register_initial_evidence(
+        reference="airflow:task-state",
+        source="airflow.read_task_state",
+        data={"state": "failed"},
+        observed_at=observed_at,
+    )
+    assert evidence.observed_at == observed_at
+    assert evidence.available is True
+
+    with pytest.raises(ValueError, match="sanitized error"):
+        EvidenceItem(
+            reference="history:unavailable",
+            source="history.read",
+            available=False,
+            authority="verified",
+        )
+
+
+def test_context_limits_prior_history_to_seven_records():
+    identity = InvestigationIdentity(
+        incident_id="incident-1", investigation_id="investigation-1", agent="triage"
+    )
+    context = build_initial_context(
+        identity=identity,
+        remaining_requests=3,
+        prior_run_history=[{"run": index} for index in range(10)],
+    )
+    assert context.prior_run_history == [{"run": index} for index in range(7)]
+
+
+def test_context_marks_bounded_sources_and_evidence():
+    identity = InvestigationIdentity(
+        incident_id="incident-1", investigation_id="investigation-1", agent="triage"
+    )
+    context = build_initial_context(
+        identity=identity,
+        remaining_requests=3,
+        original_observation={"error_message": "x" * 5000},
+        evidence=[
+            register_initial_evidence(
+                reference="logs:task",
+                source="airflow.read_logs",
+                data={"lines": ["x" * 7000]},
+            )
+        ],
+    )
+    assert "original_observation" in context.truncated_sections
+    assert context.original_observation["error_message"].endswith("[truncated]")
+    assert context.evidence[0].truncated is True
+    assert "excerpt" in context.evidence[0].data
+
+
+def test_stored_assessment_enforces_agent_specific_reasoning_limits():
+    identity = AssessmentIdentity(
+        assessment_id="assessment-1",
+        incident_id="incident-1",
+        investigation_id="investigation-1",
+        call_id="call-1",
+    )
+    StoredAssessment(
+        identity=identity,
+        agent="triage",
+        target={"dag_id": "orders"},
+        investigation_status="completed",
+        action="escalate",
+        reasoning="The task is still failing after all retries.",
+        confidence="high",
+    )
+    with pytest.raises(ValueError, match="12 words"):
+        StoredAssessment(
+            identity=identity,
+            agent="triage",
+            target={"dag_id": "orders"},
+            investigation_status="completed",
+            action="escalate",
+            reasoning="The task failed after all retries and the current state remains unavailable to the investigator.",
+            confidence="low",
+        )
