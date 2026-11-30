@@ -277,6 +277,21 @@ def test_plan_creation_links_only_matching_resolution_assessment_atomically(inve
         "incident_id": "incident", "investigation_id": identity.investigation_id,
         "assessment_id": "assessment-plan",
     }
+    version_two_document = {
+        **document,
+        "identity": {
+            "assessment_id": "assessment-plan-v2",
+            "incident_id": "incident",
+            "investigation_id": identity.investigation_id,
+        },
+    }
+    investigation_store.save_assessment(
+        incident_id="incident", investigation_id=identity.investigation_id,
+        assessment_id="assessment-plan-v2", document=version_two_document,
+    )
+    worker.create_plan_with_assessment(plan.model_copy(update={"version": 2}), "assessment-plan-v2")
+    assert worker.get_plan("linked-plan", 1)["assessment_id"] == "assessment-plan"
+    assert worker.get_plan("linked-plan", 2)["assessment_id"] == "assessment-plan-v2"
     with pytest.raises(ConflictError, match="resolution assessment"):
         worker.create_plan_with_assessment(plan.model_copy(update={"version": 2}), "missing")
     triage, _ = investigation_store.create_or_get(
@@ -298,6 +313,20 @@ def test_plan_creation_links_only_matching_resolution_assessment_atomically(inve
 
 
 def test_incident_summaries_are_bounded_and_include_latest_plan(investigation_store):
+    identity, _ = investigation_store.create_or_get(
+        incident_id="incident", agent="resolve", request_id="summary-request"
+    )
+    investigation_store.save_assessment(
+        incident_id="incident", investigation_id=identity.investigation_id,
+        assessment_id="summary-assessment",
+        document={
+            "identity": {
+                "assessment_id": "summary-assessment", "incident_id": "incident",
+                "investigation_id": identity.investigation_id,
+            },
+            "target": {"task_id": "summary-task"},
+        },
+    )
     with investigation_store.store.transaction() as connection:
         connection.execute(
             "INSERT INTO plans (plan_id, version, incident_id, status, document) VALUES ('summary-plan', 1, 'incident', 'pending_approval', %s)",
@@ -306,6 +335,10 @@ def test_incident_summaries_are_bounded_and_include_latest_plan(investigation_st
         connection.execute(
             "INSERT INTO plans (plan_id, version, incident_id, status, document) VALUES ('newer-summary-plan', 1, 'incident', 'needs_review', %s)",
             (Jsonb({"plan_id": "newer-summary-plan", "version": 1, "incident_id": "incident"}),),
+        )
+        connection.execute(
+            "INSERT INTO plan_assessments (plan_id, version, incident_id, investigation_id, assessment_id) VALUES ('newer-summary-plan', 1, 'incident', %s, 'summary-assessment')",
+            (identity.investigation_id,),
         )
         connection.execute(
             "INSERT INTO activity (incident_id, document) VALUES ('incident', %s), ('incident', %s)",
@@ -322,5 +355,6 @@ def test_incident_summaries_are_bounded_and_include_latest_plan(investigation_st
     assert summary["incident_id"] == "incident"
     assert summary["selected_plan"]["plan_id"] == "newer-summary-plan"
     assert summary["selected_plan"]["status"] == "needs_review"
+    assert summary["selected_plan"]["assessment_id"] == "summary-assessment"
     assert summary["latest_event"]["event_id"] == "summary-event"
     assert "activity" not in summary and "operations" not in summary

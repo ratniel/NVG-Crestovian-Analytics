@@ -168,8 +168,10 @@ class Worker:
                 (incident_ids,),
             ).fetchall()
             plans = connection.execute(
-                '''SELECT DISTINCT ON (p.incident_id) p.incident_id, p.document, p.status
+                '''SELECT DISTINCT ON (p.incident_id) p.incident_id, p.document, p.status, pa.assessment_id
                    FROM plans AS p
+                   LEFT JOIN plan_assessments AS pa
+                     ON pa.plan_id=p.plan_id AND pa.version=p.version
                    LEFT JOIN LATERAL (
                        SELECT activity_id FROM activity
                        WHERE incident_id=p.incident_id
@@ -198,6 +200,7 @@ class Worker:
             for row in plans:
                 plan = dict(row['document'])
                 plan['status'] = row['status']
+                plan['assessment_id'] = row['assessment_id']
                 selected_plan[row['incident_id']] = plan
             usage = {
                 incident_id: {
@@ -369,7 +372,15 @@ class Worker:
                 version = connection.execute('SELECT max(version) AS version FROM plans WHERE plan_id=%s', (plan_id,)).fetchone()['version']
             plan = self._plan(connection, plan_id, version)
             row = connection.execute('SELECT document FROM approvals WHERE plan_id=%s AND version=%s', (plan_id, version)).fetchone()
-            return {'plan': plan, 'approval': row['document'] if row else None}
+            link = connection.execute(
+                'SELECT assessment_id FROM plan_assessments WHERE plan_id=%s AND version=%s',
+                (plan_id, version),
+            ).fetchone()
+            return {
+                'plan': plan,
+                'approval': row['document'] if row else None,
+                'assessment_id': link['assessment_id'] if link else None,
+            }
 
     def save_plan(self, plan_id, version):
         with self.store.transaction() as connection:
