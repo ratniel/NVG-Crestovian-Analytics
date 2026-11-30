@@ -2,8 +2,6 @@ import os
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_UP
 
-from llama_index.llms.openai_like import OpenAILike
-
 from app.config import (
     MODEL_INPUT_BYTE_LIMIT,
     MODEL_OUTPUT_TOKEN_LIMIT,
@@ -73,20 +71,11 @@ class ModelSettings:
         raise BudgetExceeded('Model pricing is missing for the configured provider and model')
 
 
-def create_llm(settings, http_client, timeout):
-    return OpenAILike(
-        model=settings.model,
-        api_base=settings.base_url,
-        api_key=settings.api_key,
-        is_chat_model=True,
-        is_function_calling_model=True,
-        context_window=settings.max_input_bytes + settings.max_output_tokens,
-        max_tokens=settings.max_output_tokens,
-        max_retries=0,
-        timeout=timeout,
-        temperature=0,
-        async_http_client=http_client,
-    )
+def request_headers(settings):
+    """Build provider headers without exposing the credential in trace data."""
+    if not settings.api_key:
+        raise BudgetExceeded('The model provider API key is missing')
+    return {'Authorization': 'Bearer ' + settings.api_key, 'Content-Type': 'application/json'}
 
 
 def request_options(settings):
