@@ -133,6 +133,15 @@ def test_session_uses_shared_reasoning_validator_for_all_sentence_marks():
         validate_assessment_reasoning("One. Two. Three. Four.", "triage")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["source", "configuration", "schema"])
+async def test_triage_read_boundary_rejects_resolution_only_evidence(kind):
+    result = json.loads(await EvidenceTools(SimpleNamespace(agent="triage")).read_evidence(kind=kind))
+
+    assert result["available"] is False
+    assert result["error_type"] == "unsupported_read"
+
+
 def response(body, name, arguments, *, extra_calls=()):
     calls = [{"id": f"call-{name}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]
     for index, (extra_name, extra_arguments) in enumerate(extra_calls):
