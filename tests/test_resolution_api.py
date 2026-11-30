@@ -22,6 +22,7 @@ class ResolverWorker:
         self.store = SimpleNamespace(initialize=lambda: None)
         self.incidents = {}
         self.plans = {}
+        self.plan_assessments = {}
         self.updates = []
         self.prior_assessment = None
 
@@ -42,11 +43,16 @@ class ResolverWorker:
         self.plans[(plan.plan_id, plan.version)] = document
         return document
 
+    def create_plan_with_assessment(self, plan, assessment_id):
+        document = self.create_plan(plan)
+        self.plan_assessments[(plan.plan_id, plan.version)] = assessment_id
+        return document
+
     def get_plan(self, plan_id, version=None):
         if version is None:
             version = max((stored_version for stored_id, stored_version in self.plans if stored_id == plan_id), default=None)
         plan = self.plans[(plan_id, version)]
-        return {"plan": plan, "approval": None}
+        return {"plan": plan, "approval": None, "assessment_id": self.plan_assessments.get((plan_id, version))}
 
     def record_activity(self, incident_id, document):
         self.incidents[incident_id]["activity"].append(document)
@@ -101,6 +107,18 @@ class ResolverRunner:
             investigation_status="completed",
             target=TARGET,
         )
+
+    def triage_facts(self, request, incident_id):
+        assert request.triage is not None
+        assert request.triage.incident_id == incident_id
+        return [{
+            "reference": "evidence:triage:1",
+            "source": "airflow:task_state",
+            "observed_at": "2026-12-01T01:00:00+00:00",
+            "available": True,
+            "authority": "verified",
+            "data": {"state": "failed"},
+        }]
 
 
 def test_private_resolver_stores_model_skip_without_a_recovery_operation():
@@ -165,9 +183,10 @@ def test_internal_resolve_again_uses_only_the_stored_feedback_and_prior_assessme
     worker.plans[(source_plan.plan_id, source_plan.version)] = source_plan.model_dump(mode="json")
     worker.prior_assessment = {
         "incident_id": "incident-1",
-        "agent": "resolve",
-        "document": {"assessment_id": "assessment-prior", "reasoning": "The source column changed."},
+        "investigation_id": "investigation-1",
+        "document": {"agent": "resolve", "identity": {"assessment_id": "assessment-prior"}, "assessment_id": "assessment-prior", "reasoning": "The source column changed."},
     }
+    worker.plan_assessments[("plan-review", 3)] = "assessment-prior"
     runner = ResolverRunner(worker)
     app = create_app(worker=worker, adapter=ResolverAdapter(), runner=runner)
 
@@ -190,3 +209,69 @@ def test_internal_resolve_again_uses_only_the_stored_feedback_and_prior_assessme
     assert runner.request_id == "resolve-request-new"
     assert runner.context["reviewer_feedback"] == "Refresh the task state."
     assert runner.context["previous_resolution"]["assessment_id"] == "assessment-prior"
+
+
+def test_internal_triage_handoff_sends_cited_facts_without_triage_conclusions():
+    from datetime import datetime, timezone
+    from app.domain.models import PipelineEvent, TriageDecision
+
+    worker = ResolverWorker()
+    incident = worker.open_incident(ActionTarget.model_validate(TARGET))
+    event = PipelineEvent(
+        event_id="event-1",
+        pipeline_id="pl_crm_sync",
+        pipeline_type="batch_etl",
+        timestamp=datetime(2026, 12, 1, 1, tzinfo=timezone.utc),
+        status="failed",
+        target=TARGET,
+    )
+    incident["events"] = [event.model_dump(mode="json")]
+    incident["triage"] = TriageDecision(
+        event_id="event-1",
+        action="skip",
+        reasoning="The old conclusion must not guide resolution.",
+        confidence="low",
+        evidence_refs=["evidence:triage:1"],
+        investigation_id="triage-investigation",
+        assessment_id="triage-assessment",
+        incident_id="incident-1",
+        target=TARGET,
+    ).model_dump(mode="json")
+    worker.prior_assessment = {
+        "incident_id": "incident-1",
+        "investigation_id": "triage-investigation",
+        "document": {
+            "agent": "triage",
+            "identity": {
+                "assessment_id": "triage-assessment",
+                "incident_id": "incident-1",
+                "investigation_id": "triage-investigation",
+                "call_id": "triage-call",
+            },
+            "target": TARGET,
+            "investigation_status": "completed",
+            "action": "skip",
+            "reasoning": "The old conclusion must not guide resolution.",
+            "confidence": "low",
+            "evidence_refs": ["evidence:triage:1"],
+            "missing_evidence": [],
+            "investigation_question": "What does the live task state show?",
+        },
+    }
+    runner = ResolverRunner(worker)
+    app = create_app(worker=worker, adapter=ResolverAdapter(), runner=runner)
+
+    with TestClient(app, client=("127.0.0.1", 4321)) as client:
+        response = client.post(
+            "/internal/incidents/incident-1/resolve",
+            json={
+                "request_id": "triage-resolve-1",
+                "triage_assessment_id": "triage-assessment",
+                "investigation_question": "What does the live task state show?",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert runner.request.triage is None
+    assert runner.request.question == "What does the live task state show?"
+    assert [fact.reference for fact in runner.context["gathered_facts"]] == ["evidence:triage:1"]

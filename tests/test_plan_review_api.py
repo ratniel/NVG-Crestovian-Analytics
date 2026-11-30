@@ -32,20 +32,7 @@ class ReviewWorker:
     def get_plan(self, plan_id, version=None):
         assert plan_id == self.plan["plan_id"]
         assert version == self.plan["version"]
-        return {"plan": self.plan, "approval": None}
-
-    def get_incident(self, incident_id):
-        assert incident_id == "incident-1"
-        return {
-            "activity": [
-                {
-                    "kind": "resolution_plan_assessment",
-                    "plan_id": "plan-1",
-                    "version": 3,
-                    "assessment_id": "assessment-3",
-                }
-            ]
-        }
+        return {"plan": self.plan, "approval": None, "assessment_id": "assessment-3"}
 
     def reject_plan_and_queue_resolution(self, **values):
         self.calls.append(values)
@@ -103,7 +90,7 @@ def test_resolve_again_uses_stored_assessment_and_replays_same_request():
 
 def test_resolve_again_requires_a_stored_assessment_link():
     worker = ReviewWorker()
-    worker.get_incident = lambda incident_id: {"activity": []}
+    worker.get_plan = lambda plan_id, version=None: {"plan": worker.plan, "approval": None}
     app = create_app(worker=worker, adapter=object(), runner=object())
 
     with TestClient(app) as client:

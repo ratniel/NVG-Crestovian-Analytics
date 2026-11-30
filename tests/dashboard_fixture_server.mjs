@@ -193,6 +193,31 @@ function send(response, status, value, type = "application/json") {
   response.end(type === "application/json" ? JSON.stringify(value) : value);
 }
 
+function incidentSummary(incident) {
+  const latestPlan = [...(incident.plans ?? [])].sort((left, right) => (right.version ?? 0) - (left.version ?? 0))[0];
+  const assessmentLink = (incident.activity ?? []).find((item) =>
+    item.kind === "resolution_plan_assessment"
+    && item.plan_id === latestPlan?.plan_id
+    && item.version === latestPlan?.version);
+  return {
+    incident_id: incident.incident_id,
+    status: incident.status,
+    reason: incident.reason,
+    target: incident.target,
+    triage: incident.triage,
+    resolution: incident.resolution,
+    verification_status: incident.verification_status,
+    verification_result: incident.verification_result,
+    received_at: incident.events?.[0]?.timestamp,
+    updated_at: incident.updated_at ?? incident.events?.at(-1)?.timestamp,
+    latest_event: incident.events?.at(-1),
+    latest_activity: incident.activity?.at(-1),
+    selected_plan: latestPlan ? { ...latestPlan, assessment_id: assessmentLink?.assessment_id } : null,
+    agent_usage: incident.agent_usage ?? {},
+    phoenix_url: incident.phoenix_url ?? "http://localhost:6006/",
+  };
+}
+
 const server = createServer(async (request, response) => {
   const path = new URL(request.url, "http://127.0.0.1:8765").pathname;
   if (request.method === "GET" && path === "/dashboard-config") {
@@ -202,7 +227,7 @@ const server = createServer(async (request, response) => {
     return send(response, 200, { day: "2026-12-01", limit: 3, committed: 0.18, available: 2.82 });
   }
   if (request.method === "GET" && path === "/incidents") {
-    return send(response, 200, incidents);
+    return send(response, 200, incidents.map(incidentSummary));
   }
   const match = path.match(/^\/incidents\/([^/]+)$/);
   if (request.method === "GET" && match) {

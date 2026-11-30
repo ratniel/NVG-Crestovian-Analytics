@@ -85,10 +85,6 @@ def create_app(*, worker=None, adapter=None, runner=None, resolver_transport=Non
         return decision
 
     @app.get('/incidents')
-    def incidents(limit: int = Query(default=100, ge=1, le=500)):
-        return [incident_view(worker, incident) for incident in worker.list_incidents(limit)]
-
-    @app.get('/incident-summaries')
     def incident_summaries(limit: int = Query(default=100, ge=1, le=500)):
         return [
             {**summary, 'phoenix_url': 'http://localhost:6006/'}

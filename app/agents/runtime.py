@@ -694,7 +694,7 @@ class AgentRunner:
             plan = plan.model_copy(update={'action': 'escalate', 'executable': False, 'reasoning': error})
         return plan
 
-    async def assess_resolution(self, request, incident_id, request_id=None, initial_context=None, reviewer_feedback=None, previous_resolution=None):
+    async def assess_resolution(self, request, incident_id, request_id=None, initial_context=None, reviewer_feedback=None, previous_resolution=None, gathered_facts=None):
         """Return and store the bounded resolution assessment before plan creation."""
         _, _, _, assessment = await self._resolve_assessment(
             request,
@@ -703,10 +703,11 @@ class AgentRunner:
             initial_context=initial_context,
             reviewer_feedback=reviewer_feedback,
             previous_resolution=previous_resolution,
+            gathered_facts=gathered_facts,
         )
         return assessment
 
-    async def _resolve_assessment(self, request, incident_id, request_id=None, initial_context=None, reviewer_feedback=None, previous_resolution=None):
+    async def _resolve_assessment(self, request, incident_id, request_id=None, initial_context=None, reviewer_feedback=None, previous_resolution=None, gathered_facts=None):
         request = ResolveRequest.model_validate(request)
         if self.backend is None:
             raise ValueError('A live evidence backend is required for resolution evidence')
@@ -732,7 +733,10 @@ class AgentRunner:
             attempt_history=request.attempt_history,
             metadata={
                 'question': request.question,
-                'gathered_facts': self.triage_facts(request, incident_id),
+                'gathered_facts': [
+                    item.model_dump(mode='json') if hasattr(item, 'model_dump') else item
+                    for item in (self.triage_facts(request, incident_id) if gathered_facts is None else gathered_facts)
+                ],
                 'reviewer_feedback': reviewer_feedback,
                 'previous_resolution': previous_resolution,
             },

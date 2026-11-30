@@ -116,6 +116,15 @@ def store_resolution_result(worker, result):
     return worker.create_plan_with_assessment(result.plan, result.assessment_id)
 
 
+def assessment_id_for_plan(worker, plan_id, version):
+    """Read the assessment link from the shared exact-version plan result."""
+    stored = worker.get_plan(plan_id, version)
+    assessment_id = stored.get('assessment_id')
+    if not isinstance(assessment_id, str) or not assessment_id:
+        raise KeyError((plan_id, version))
+    return assessment_id
+
+
 def _result(assessment, decision, reason, plan):
     return ResolutionResult(
         model_assessment=assessment,

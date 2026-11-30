@@ -5,7 +5,7 @@ from dataclasses import replace
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.domain.models import RecoveryPlan, ResolveDecision, ResolveRequest
+from app.domain.models import RecoveryPlan, ResolveDecision, ResolveRequest, TriageDecision
 from app.integrations.catalog import catalog_entry, pipeline_for_dag
 from app.service import local_client, request_context, service_app
 from app.storage.worker import ConflictError
@@ -71,6 +71,37 @@ def create_app(*, worker=None, adapter=None, runner=None):
             question=job.investigation_question,
             attempt_history=event.attempt_history,
         )
+        if job.triage_assessment_id:
+            stored_triage = await asyncio.to_thread(runner.investigations.assessment, job.triage_assessment_id)
+            document = stored_triage['document']
+            identity = document.get('identity', {})
+            if (
+                stored_triage['incident_id'] != incident_id
+                or document.get('agent') != 'triage'
+                or identity.get('assessment_id') != job.triage_assessment_id
+                or identity.get('incident_id') != incident_id
+                or identity.get('investigation_id') != stored_triage['investigation_id']
+                or document.get('target') != event.target.model_dump(mode='json')
+                or document.get('investigation_question') != job.investigation_question
+            ):
+                raise ConflictError('The triage job does not match its stored assessment')
+            request_body = request_body.model_copy(update={'triage': TriageDecision(
+                event_id=event.event_id,
+                action=document['action'],
+                reasoning=document['reasoning'],
+                confidence=document['confidence'],
+                evidence_refs=document['evidence_refs'],
+                missing_evidence=document['missing_evidence'],
+                cause=document.get('cause'),
+                incident_id=incident_id,
+                investigation_id=identity['investigation_id'],
+                assessment_id=job.triage_assessment_id,
+                call_id=identity.get('call_id'),
+                investigation_status=document['investigation_status'],
+                target=event.target,
+                investigation_question=job.investigation_question,
+                stop_reason=document.get('stop_reason'),
+            )})
         previous_resolution = None
         if job.prior_assessment_id:
             linked_id = await asyncio.to_thread(
@@ -79,7 +110,7 @@ def create_app(*, worker=None, adapter=None, runner=None):
             if linked_id != job.prior_assessment_id:
                 raise ConflictError('The reviewer job does not match the stored plan assessment')
             stored = await asyncio.to_thread(runner.investigations.assessment, linked_id)
-            if stored['incident_id'] != incident_id or stored['agent'] != 'resolve':
+            if stored['incident_id'] != incident_id or stored['document'].get('agent') != 'resolve':
                 raise ConflictError('The prior resolution assessment does not match the incident')
             previous_resolution = stored['document']
         return await prepare_resolution(
@@ -126,7 +157,8 @@ def create_app(*, worker=None, adapter=None, runner=None):
             'pipeline_id': pipeline_id,
             'pipeline_type': catalog['type'],
         })
-        selected_request = independent_resolution_request(selected_request)
+        independent_input = independent_resolution_request(selected_request, runner)
+        selected_request = independent_input.request
         if request_id is None:
             request_id = 'resolve:' + selected_request.incident_id
 
@@ -136,6 +168,7 @@ def create_app(*, worker=None, adapter=None, runner=None):
             request_id=request_id,
             reviewer_feedback=reviewer_feedback,
             previous_resolution=previous_resolution,
+            gathered_facts=independent_input.gathered_facts,
         )
         if expected_investigation_id and assessment.investigation_id != expected_investigation_id:
             raise ConflictError('The resolution result does not match its queued investigation')
@@ -154,9 +187,7 @@ def create_app(*, worker=None, adapter=None, runner=None):
         if stored is not None:
             plan = stored['plan']
             try:
-                linked_id = await asyncio.to_thread(
-                    assessment_id_for_plan, worker, plan_id, plan_version,
-                )
+                linked_id = await asyncio.to_thread(assessment_id_for_plan, worker, plan_id, plan_version)
             except KeyError:
                 linked_id = None
             if linked_id not in {None, assessment.assessment_id}:

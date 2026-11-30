@@ -107,6 +107,7 @@ function updateSection(id, data, build) {
 }
 
 function eventTimestamp(incident) {
+  if (incident.latest_event && typeof incident.latest_event === "object") return incident.latest_event;
   const events = list(incident.events);
   return events
     .map((event, index) => ({ event, index, timestamp: Date.parse(event.timestamp) }))
@@ -142,7 +143,8 @@ function renderIncidentList(incidents) {
     button.dataset.incidentId = incident.incident_id;
     button.setAttribute("aria-current", String(incident.incident_id === state.selectedId));
     const target = incident.target ?? {};
-    const changed = list(incident.activity).some((item) => ["status", "plan", "approval", "operation_result"].includes(item.kind));
+    const changed = ["status", "plan", "approval", "operation_result"].includes(incident.latest_activity?.kind)
+      || list(incident.activity).some((item) => ["status", "plan", "approval", "operation_result"].includes(item.kind));
     const severity = eventTimestamp(incident).severity ?? eventTimestamp(incident).metadata?.severity;
     const status = incident.status === "queued" || !changed ? "NEW" : `UPDATED${severity ? ` · ${label(severity).toUpperCase()}` : ""}`;
     const meta = node("span", undefined, "incident-meta");
@@ -578,7 +580,7 @@ async function refresh() {
   state.loading = true;
   const errors = [];
   try {
-    const results = await Promise.allSettled([request("/incident-summaries"), request("/budget")]);
+    const results = await Promise.allSettled([request("/incidents"), request("/budget")]);
     const [incidentsResult, budgetResult] = results;
     if (incidentsResult.status === "fulfilled") {
       const incidents = incidentsResult.value;
@@ -587,8 +589,8 @@ async function refresh() {
       } else {
         state.incidents = incidents;
         updateCounts(incidents);
-        renderLists();
         state.selectedId = selectedIncidentId(state.selectedId, incidents, state.tab);
+        renderLists();
         if (state.selectedId && incidents.some((incident) => incident.incident_id === state.selectedId)) {
           try { await refreshDetail(); } catch (error) { errors.push(error.message); }
         } else if (!incidents.length) {

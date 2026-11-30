@@ -3,6 +3,7 @@ const approvedStatuses = new Set(["approved", "executing", "verifying"]);
 const unapprovedStatuses = new Set([
   "assessed",
   "investigating",
+  "resolving",
   "needs_review",
   "pending_approval",
   "queued",
@@ -15,6 +16,8 @@ function values(incident, key) {
 }
 
 function latestTimestamp(incident) {
+  const summaryTime = Date.parse(incident?.latest_event?.timestamp ?? "");
+  if (Number.isFinite(summaryTime)) return summaryTime;
   const events = values(incident, "events");
   const eventTimes = events.map((event) => Date.parse(event?.timestamp)).filter(Number.isFinite);
   if (eventTimes.length) return Math.max(...eventTimes);
@@ -33,7 +36,7 @@ export function incidentTab(incident) {
   const status = incident?.status;
   const triageAction = incident?.triage?.action;
   const plans = values(incident, "plans");
-  const latestPlan = [...plans].sort((left, right) => (right.version ?? 0) - (left.version ?? 0))[0];
+  const latestPlan = incident?.selected_plan ?? [...plans].sort((left, right) => (right.version ?? 0) - (left.version ?? 0))[0];
   const planStatus = latestPlan?.status;
 
   if (status === "resolved") return "confirmed";
@@ -64,8 +67,9 @@ export function filterIncidents(incidents, tab, search = "") {
 }
 
 export function selectedIncidentId(currentId, incidents, tab, search = "") {
-  if (currentId && incidents.some((incident) => incident.incident_id === currentId)) return currentId;
-  return filterIncidents(incidents, tab, search)[0]?.incident_id ?? null;
+  const visible = filterIncidents(incidents, tab, search);
+  if (currentId && visible.some((incident) => incident.incident_id === currentId)) return currentId;
+  return visible[0]?.incident_id ?? null;
 }
 
 export function reviewActions(plan, isLatest, reviewerName = "") {

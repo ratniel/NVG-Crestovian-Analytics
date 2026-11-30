@@ -5,10 +5,23 @@ from app.agents.context import EvidenceItem
 from app.domain.models import ActionTarget, PlanOperation, RecoveryPlan, ResolveRequest, TriageDecision
 from app.workflows.resolution import (
     ResolutionResult,
+    assessment_id_for_plan,
     assemble_recovery_plan,
     independent_resolution_request,
     store_resolution_result,
 )
+
+
+def test_plan_assessment_lookup_uses_the_shared_plan_read_field():
+    class Worker:
+        def get_plan(self, plan_id, version):
+            assert (plan_id, version) == ('plan-1', 3)
+            return {'plan': {'plan_id': plan_id, 'version': version}, 'approval': None, 'assessment_id': 'assessment-3'}
+
+        def get_incident(self, incident_id):
+            raise AssertionError('The plan read already supplies its assessment ID')
+
+    assert assessment_id_for_plan(Worker(), 'plan-1', 3) == 'assessment-3'
 
 
 def target():

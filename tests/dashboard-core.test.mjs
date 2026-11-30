@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { filterIncidents, reviewActions, selectedIncidentId, sortIncidentsNewestFirst } from "../app/static/dashboard-core.mjs";
+import { filterIncidents, incidentTab, reviewActions, selectedIncidentId, sortIncidentsNewestFirst } from "../app/static/dashboard-core.mjs";
 
 const incident = (incident_id, status, timestamp, overrides = {}) => ({
   incident_id,
@@ -22,6 +22,26 @@ test("incidents sort newest first and preserve input order for timestamp ties", 
     sortIncidentsNewestFirst(incidents).map((item) => item.incident_id),
     ["newest", "tie-first", "tie-second", "older"],
   );
+});
+
+test("summary incidents sort by latest event time and preserve stable selection", () => {
+  const incidents = [
+    { incident_id: "later-update", updated_at: "2026-12-01T10:13:00Z", latest_event: { timestamp: "2026-12-01T10:00:00Z" }, status: "needs_review" },
+    { incident_id: "new-event", updated_at: "2026-12-01T10:12:00Z", latest_event: { timestamp: "2026-12-01T10:12:00Z" }, status: "needs_review" },
+    { incident_id: "same-time", updated_at: "2026-12-01T10:11:00Z", latest_event: { timestamp: "2026-12-01T10:12:00Z" }, status: "needs_review" },
+  ];
+
+  assert.deepEqual(sortIncidentsNewestFirst(incidents).map((item) => item.incident_id), ["new-event", "same-time", "later-update"]);
+  assert.equal(selectedIncidentId("later-update", incidents, "unapproved"), "later-update");
+});
+
+test("summary selected plan controls the incident tab", () => {
+  assert.equal(incidentTab(incident("pending", "assessed", "2026-12-01T10:00:00Z", {
+    selected_plan: { plan_id: "plan-1", version: 1, status: "pending_approval", assessment_id: "assessment-1" },
+  })), "unapproved");
+  assert.equal(incidentTab(incident("active", "executing", "2026-12-01T10:00:00Z", {
+    selected_plan: { plan_id: "plan-1", version: 1, status: "executing", assessment_id: "assessment-1" },
+  })), "approved");
 });
 
 test("tab filters keep recovery outcomes out of confirmed resolutions", () => {
@@ -58,6 +78,15 @@ test("new arrivals do not replace a selected incident during polling", () => {
 
   assert.equal(selectedIncidentId("selected", incidents, "unapproved"), "selected");
   assert.equal(selectedIncidentId(null, incidents, "unapproved"), "newest");
+});
+
+test("selection moves when its incident leaves the active tab", () => {
+  const incidents = [
+    incident("new-review", "needs_review", "2026-12-01T10:12:00Z"),
+    incident("selected-resolved", "resolved", "2026-12-01T10:10:00Z"),
+  ];
+
+  assert.equal(selectedIncidentId("selected-resolved", incidents, "unapproved"), "new-review");
 });
 
 test("plan controls require the latest valid executable plan and a reviewer", () => {
