@@ -168,6 +168,16 @@ class Store:
                     document jsonb NOT NULL,
                     created_at timestamptz NOT NULL DEFAULT now()
                 );
+                CREATE TABLE IF NOT EXISTS plan_assessments (
+                    plan_id text NOT NULL,
+                    version integer NOT NULL,
+                    incident_id text NOT NULL REFERENCES incidents,
+                    investigation_id text NOT NULL REFERENCES investigations,
+                    assessment_id text NOT NULL UNIQUE REFERENCES assessments,
+                    created_at timestamptz NOT NULL DEFAULT now(),
+                    PRIMARY KEY (plan_id, version),
+                    FOREIGN KEY (plan_id, version) REFERENCES plans
+                );
                 CREATE INDEX IF NOT EXISTS events_incident ON events (incident_id);
                 CREATE INDEX IF NOT EXISTS operations_resource ON operations (resource_key, kind);
                 CREATE INDEX IF NOT EXISTS assessments_investigation ON assessments (investigation_id, created_at);

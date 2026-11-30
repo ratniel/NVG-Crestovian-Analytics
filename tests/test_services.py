@@ -39,6 +39,13 @@ def test_public_triage_persists_assessment_without_background_job(worker, event_
         assert client.get('/ready').status_code == 200
         assert client.get('/budget').json()['limit'] == 3.0
         assert client.get('/incidents').status_code == 200
+        summaries = client.get('/incident-summaries').json()
+        assert summaries[0]['incident_id'] == decision['incident_id']
+        assert 'selected_plan' in summaries[0]
+        assert 'agent_usage' in summaries[0]
+        assert 'events' not in summaries[0]
+        assert 'activity' not in summaries[0]
+        assert 'model_calls' not in summaries[0]
 
     spans = span_exporter.get_finished_spans()
     assert {span.instrumentation_scope.name for span in spans} == {'pipeline-agents'}

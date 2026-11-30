@@ -5,7 +5,7 @@
 - Branch: `codex/shared-foundation`.
 - Worktree: `/Users/ratniel/.codex/worktrees/d4f6/NVG-Crestovian-Analytics`.
 - Baseline commit: `39877292b540be700c873a985238f5c0a986c0c9`.
-- Final implementation commit: `bd852ceebd56b58ffa58dc96b9681a6b81235164`.
+- Final implementation commit: pending.
 
 ## Shared context
 
@@ -17,8 +17,10 @@ It marks missing evidence as unavailable.
 It records unknown observation times as `null`.
 It limits prior run history to seven entries.
 It marks bounded text and evidence.
-It removes credentials and nested triage conclusions from resolution input.
+It removes credentials and all nested triage fields from resolution input.
 It adds configuration only for the `web_analytics` target.
+It marks a failed configuration read as unavailable.
+It keeps a verified missing setting distinct from a failed read.
 
 ```python
 build_initial_context(
@@ -45,6 +47,7 @@ build_initial_context(
 `AssessmentIdentity` fields are `assessment_id`, `incident_id`, `investigation_id`, and `call_id`.
 `StoredAssessment` carries the identity, agent, target, status, action, reasoning, confidence, cause, evidence references, missing evidence, investigation question, and stop reason.
 `StoredAssessment` checks the sentence and word limits for its agent.
+`validate_assessment_reasoning` applies the same limits at the live assessment boundary.
 
 ## Storage interfaces
 
@@ -54,6 +57,8 @@ The new investigation keeps the incident ID and starts a fresh allowance.
 Use `Worker.reserve_model_call` for each provider request.
 Pass the investigation ID and the agent request limit.
 This call reserves the request and daily budget in one transaction.
+The current agent runtime does not pass these arguments yet.
+Luna 2 owns that runtime integration.
 The triage limit is 3 requests.
 The resolution limit is 5 requests.
 The shared UTC-day budget defaults to `$3.00`.
@@ -75,13 +80,25 @@ Worker.reject_plan_and_queue_resolution(
     *, plan_id: str, version: int, request_id: str,
     prior_assessment_id: str, reviewer_feedback: str | None = None,
 ) -> tuple[InvestigationIdentity, bool]
+
+Worker.create_plan_with_assessment(plan, assessment_id) -> dict
+Worker.list_incident_summaries(limit=100) -> list[dict]
 ```
+
+`Worker.create_plan_with_assessment` stores the plan and its resolution assessment link in one transaction.
+It checks the assessment agent, incident, investigation identity, and target.
+Each assessment can identify one plan version.
+`Worker.list_incident_summaries` returns at most 500 records with the latest event, activity, plan, and usage.
+It uses batched reads and does not return full incident histories.
+The `GET /incident-summaries` route uses this summary interface.
+The dashboard uses this route.
 
 `Worker.reject_plan_and_queue_resolution` rejects the exact latest unapproved plan.
 It stores the feedback and prior assessment link.
 It creates or reuses one resolution investigation.
 It queues one resolution job in the same transaction.
-It uses the plan row lock that approval uses.
+It locks the incident row before the plan row.
+Plan creation, approval, rejection, and execution use this lock order.
 It returns the investigation identity and a created flag.
 `False` means the request reused its stored investigation and job.
 The method rejects stale, approved, or executing plans.
@@ -92,7 +109,7 @@ Public triage must not call this method.
 Use `InvestigationStore.save_assessment` for a final assessment.
 Pass `call_id=None` when no provider response exists.
 
-The database migration adds investigation, request, evidence, and assessment tables.
+The database migration adds investigation, request, evidence, assessment, and plan-assessment tables.
 It adds `investigation_id` to `model_calls`.
 It keeps the existing incident, plan, approval, operation, and budget records.
 The existing `budget_days` and `model_calls` tables remain the daily ledger.
@@ -109,13 +126,14 @@ Do not copy request counters, budget checks, or plan rejection rules.
 
 ## Checks and limits
 
-The context, model pricing, triage route, and Airflow adapter checks passed.
-The combined check ran 42 tests.
-Python compile checks passed.
-The three application entry modules imported successfully.
-The storage tests cover request limits, daily budget rollback, evidence limits, duplicate delivery, and atomic Resolve again.
-The storage tests could not connect to PostgreSQL.
-The sandbox denied the local connection to `127.0.0.1:5432`.
+The context, model pricing, triage, and Airflow checks passed.
+The focused run passed 46 tests.
+Python compile checks passed for `app/` and `tests/`.
+The application entry modules imported successfully.
+`git diff --check` passed.
+The storage tests cover request limits, daily budget rollback, evidence limits, duplicate delivery, atomic Resolve again, plan-assessment links, and incident summaries.
+The storage and service tests could not connect to PostgreSQL.
+The sandbox blocked the connection to `127.0.0.1:5432`.
 The tests stopped before database initialization.
 No stack was started or stopped.
 No supplied `airflow/` or `mock_data/` file changed.

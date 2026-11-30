@@ -28,8 +28,8 @@ def test_resolution_context_removes_nested_triage_conclusions_and_credentials():
             "database_password": "hidden",
         },
         previous_resolution={
-            "triage": {"action": "skip", "reasoning": "secret conclusion", "cause": "secret cause"},
-            "plan": {"status": "rejected", "operation_results": [{"status": "no_change"}]},
+            "triage_output": {"action": "skip", "reasoning": "secret conclusion", "cause": "secret cause"},
+            "plan": {"metadata": {"triage_result": "secret result"}, "status": "rejected", "operation_results": [{"status": "no_change"}]},
         },
         remaining_requests=5,
     )
@@ -37,8 +37,60 @@ def test_resolution_context_removes_nested_triage_conclusions_and_credentials():
     serialized = context.model_dump(mode="json")
     assert "triage" not in serialized["previous_resolution"]
     assert "secret conclusion" not in str(serialized)
+    assert "secret result" not in str(serialized)
     assert "token" not in serialized["configuration"]["web_analytics_user_column"]
     assert serialized["configuration"]["web_analytics_user_column"]["value"] == "user_id"
+
+
+def test_resolution_configuration_marks_missing_read_unavailable():
+    identity = InvestigationIdentity(
+        incident_id="incident-1", investigation_id="investigation-2", agent="resolve"
+    )
+    context = build_initial_context(
+        identity=identity,
+        target={"pipeline_id": "pl_web_analytics"},
+        configuration=None,
+        remaining_requests=5,
+    )
+
+    class EvidenceRecorder:
+        def __init__(self):
+            self.items = []
+
+        def register_evidence(self, investigation_id, evidence):
+            self.items.append(evidence)
+
+    recorder = EvidenceRecorder()
+    register_context_evidence(recorder, context)
+    setting = context.configuration["web_analytics_user_column"]
+    evidence = next(item for item in recorder.items if item.reference == "context:configuration")
+    assert setting["available"] is False
+    assert evidence.available is False
+    assert evidence.data["web_analytics_user_column"]["available"] is False
+
+
+def test_resolution_configuration_distinguishes_verified_absence_and_irrelevant_targets():
+    identity = InvestigationIdentity(
+        incident_id="incident-1", investigation_id="investigation-2", agent="resolve"
+    )
+    absent = build_initial_context(
+        identity=identity,
+        target={"dag_id": "web_analytics"},
+        configuration={"key": "web_analytics_user_column", "exists": False, "value": None},
+        remaining_requests=5,
+    )
+    setting = absent.configuration["web_analytics_user_column"]
+    assert setting["available"] is True
+    assert setting["exists"] is False
+    assert setting["effective_value"] == "user_uuid"
+
+    unrelated = build_initial_context(
+        identity=identity,
+        target={"dag_id": "orders"},
+        configuration={"key": "web_analytics_user_column", "exists": False, "value": None},
+        remaining_requests=5,
+    )
+    assert unrelated.configuration == {}
 
 
 def test_initial_evidence_records_source_time_and_unavailability():
@@ -155,4 +207,32 @@ def test_stored_assessment_enforces_agent_specific_reasoning_limits():
             action="escalate",
             reasoning="The task failed after all retries and the current state remains unavailable to the investigator.",
             confidence="low",
+        )
+
+
+def test_shared_reasoning_validator_accepts_question_and_exclamation_endings():
+    from app.agents.context import validate_assessment_reasoning
+
+    validate_assessment_reasoning("The task failed! Logs are missing?", "triage")
+
+    with pytest.raises(ValueError, match="sentence limit"):
+        validate_assessment_reasoning("One. Two? Three! Four.", "triage")
+
+
+def test_live_assessment_boundary_uses_shared_reasoning_validator():
+    from app.agents.runtime import AgentSession
+
+    session = AgentSession.__new__(AgentSession)
+    session.step = lambda *_args: None
+    session.agent = "triage"
+    session.evidence = {"event:1": {"available": True}}
+    session.clean = lambda value: value
+    session.activity = lambda *_args, **_kwargs: None
+    with pytest.raises(ValueError, match="12 words"):
+        session.finish(
+            action="escalate",
+            reasoning="This sentence has more than twelve words because it adds several extra words beyond the strict limit.",
+            confidence="low",
+            evidence_refs=["event:1"],
+            missing_evidence=[],
         )

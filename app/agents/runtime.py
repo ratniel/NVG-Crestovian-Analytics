@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.config import RESOLUTION_READ_LIMIT, RESOLUTION_REQUEST_LIMIT, TRIAGE_READ_LIMIT, TRIAGE_REQUEST_LIMIT
 from app.integrations.history import history_evidence
 from app.domain.models import PipelineEvent, RecoveryPlan, ResolveRequest, TriageDecision
+from app.agents.context import validate_assessment_reasoning
 from app.integrations.model_provider import ModelSettings, create_llm, reported_cost, request_options
 from app.observability.tracing import observation, record_output, sanitized, start_model_span
 from app.domain.policy import get_policy
@@ -185,6 +186,7 @@ class AgentSession:
     def finish(self, **values):
         self.step()
         assessment = AgentAssessment.model_validate(values)
+        validate_assessment_reasoning(assessment.reasoning, self.agent)
         if any(reference not in self.evidence for reference in assessment.evidence_refs):
             raise ValueError('The assessment refers to evidence that was not read')
         unavailable = [reference for reference in assessment.evidence_refs if self.evidence[reference].get('available') is False]

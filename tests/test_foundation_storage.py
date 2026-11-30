@@ -240,3 +240,87 @@ def test_reject_plan_and_queue_resolution_is_atomic_and_idempotent(investigation
             request_id="stale-plan-request",
             prior_assessment_id="resolve-assessment",
         )
+
+
+def test_plan_creation_links_only_matching_resolution_assessment_atomically(investigation_store):
+    from app.domain.models import ActionTarget, RecoveryPlan
+
+    identity, _ = investigation_store.create_or_get(
+        incident_id="incident", agent="resolve", request_id="plan-request"
+    )
+    target = ActionTarget(
+        airflow_instance="local", dag_id="web_analytics", run_id="run-1",
+        task_id="load", observed_try_number=1,
+    )
+    with investigation_store.store.transaction() as connection:
+        connection.execute("UPDATE incidents SET target_key=%s WHERE incident_id='incident'", (target.task_key(),))
+    document = {
+        "identity": {"assessment_id": "assessment-plan", "incident_id": "incident", "investigation_id": identity.investigation_id},
+        "target": target.model_dump(mode="json"), "action": "retry",
+    }
+    investigation_store.save_assessment(
+        incident_id="incident", investigation_id=identity.investigation_id,
+        assessment_id="assessment-plan", document=document,
+    )
+    plan = RecoveryPlan(
+        plan_id="linked-plan", version=1, incident_id="incident", target=target,
+        executable=True, reasoning="The source recovered.", recovery_basis="upstream_recovered",
+        operations=[],
+    )
+    worker = Worker(investigation_store.store)
+    worker.create_plan_with_assessment(plan, "assessment-plan")
+    with investigation_store.store.transaction() as connection:
+        link = connection.execute(
+            "SELECT incident_id, investigation_id, assessment_id FROM plan_assessments WHERE plan_id='linked-plan' AND version=1"
+        ).fetchone()
+    assert link == {
+        "incident_id": "incident", "investigation_id": identity.investigation_id,
+        "assessment_id": "assessment-plan",
+    }
+    with pytest.raises(ConflictError, match="resolution assessment"):
+        worker.create_plan_with_assessment(plan.model_copy(update={"version": 2}), "missing")
+    triage, _ = investigation_store.create_or_get(
+        incident_id="incident", agent="triage", request_id="triage-plan-request"
+    )
+    investigation_store.save_assessment(
+        incident_id="incident", investigation_id=triage.investigation_id,
+        assessment_id="triage-assessment",
+        document={
+            "identity": {
+                "assessment_id": "triage-assessment", "incident_id": "incident",
+                "investigation_id": triage.investigation_id,
+            },
+            "target": target.model_dump(mode="json"),
+        },
+    )
+    with pytest.raises(ConflictError, match="resolution assessment"):
+        worker.create_plan_with_assessment(plan.model_copy(update={"version": 2}), "triage-assessment")
+
+
+def test_incident_summaries_are_bounded_and_include_latest_plan(investigation_store):
+    with investigation_store.store.transaction() as connection:
+        connection.execute(
+            "INSERT INTO plans (plan_id, version, incident_id, status, document) VALUES ('summary-plan', 1, 'incident', 'pending_approval', %s)",
+            (Jsonb({"plan_id": "summary-plan", "version": 1, "incident_id": "incident"}),),
+        )
+        connection.execute(
+            "INSERT INTO plans (plan_id, version, incident_id, status, document) VALUES ('newer-summary-plan', 1, 'incident', 'needs_review', %s)",
+            (Jsonb({"plan_id": "newer-summary-plan", "version": 1, "incident_id": "incident"}),),
+        )
+        connection.execute(
+            "INSERT INTO activity (incident_id, document) VALUES ('incident', %s), ('incident', %s)",
+            (
+                Jsonb({"kind": "plan", "plan_id": "summary-plan", "version": 1}),
+                Jsonb({"kind": "plan", "plan_id": "newer-summary-plan", "version": 1}),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO events (event_id, incident_id, document, source_document) VALUES ('summary-event', 'incident', %s, %s)",
+            (Jsonb({"event_id": "summary-event"}), Jsonb({"event_id": "summary-event"})),
+        )
+    summary = Worker(investigation_store.store).list_incident_summaries(limit=1)[0]
+    assert summary["incident_id"] == "incident"
+    assert summary["selected_plan"]["plan_id"] == "newer-summary-plan"
+    assert summary["selected_plan"]["status"] == "needs_review"
+    assert summary["latest_event"]["event_id"] == "summary-event"
+    assert "activity" not in summary and "operations" not in summary

@@ -352,7 +352,7 @@ async function refresh() {
   state.loading = true;
   const errors = [];
   try {
-    const results = await Promise.allSettled([request("/incidents"), request("/budget")]);
+    const results = await Promise.allSettled([request("/incident-summaries"), request("/budget")]);
     const [incidentsResult, budgetResult] = results;
     if (incidentsResult.status === "fulfilled") {
       const incidents = incidentsResult.value;

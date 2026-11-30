@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from typing import Any, Literal
 
@@ -91,13 +92,18 @@ class StoredAssessment(BaseModel):
 
     @model_validator(mode="after")
     def reasoning_is_bounded(self):
-        sentences = [part.strip() for part in self.reasoning.split(".") if part.strip()]
-        sentence_limit = 3 if self.agent == "triage" else 5
-        if len(sentences) > sentence_limit:
-            raise ValueError("Assessment reasoning exceeds its sentence limit")
-        if any(len(sentence.split()) > 12 for sentence in sentences):
-            raise ValueError("Assessment reasoning sentence exceeds 12 words")
+        validate_assessment_reasoning(self.reasoning, self.agent)
         return self
+
+
+def validate_assessment_reasoning(reasoning: str, agent: AgentName) -> None:
+    """Enforce the same short reasoning limit for stored and live assessments."""
+    sentences = [part.strip() for part in re.split(r"[.!?]+", reasoning) if part.strip()]
+    sentence_limit = 3 if agent == "triage" else 5
+    if len(sentences) > sentence_limit:
+        raise ValueError("Assessment reasoning exceeds its sentence limit")
+    if any(len(sentence.split()) > 12 for sentence in sentences):
+        raise ValueError("Assessment reasoning sentence exceeds 12 words")
 
 
 class InvestigationContext(BaseModel):
@@ -158,7 +164,7 @@ def build_initial_context(
         "remaining_requests": remaining_requests,
         "evidence": evidence or [],
         "investigation_question": investigation_question,
-        "configuration": configuration or {},
+        "configuration": _initial_configuration(target, configuration),
         "gathered_facts": gathered_facts or [],
         "reviewer_feedback": reviewer_feedback,
         "previous_resolution": previous_resolution,
@@ -239,12 +245,24 @@ _INITIAL_EVIDENCE_SECTIONS = {
 }
 
 
+def _initial_configuration(target: Any, configuration: Any) -> dict[str, Any]:
+    if _is_web_analytics_target(target) and configuration is None:
+        return {"web_analytics_user_column": {"available": False, "error": "The configuration read failed."}}
+    return configuration if isinstance(configuration, dict) else {}
+
+
 def register_context_evidence(investigation_store, context: InvestigationContext) -> list[str]:
     """Persist each supplied context section under a stable citation reference."""
     registered = []
     for section, (source, authority) in _INITIAL_EVIDENCE_SECTIONS.items():
         data = getattr(context, section)
-        available = data is not None
+        unavailable_configuration = (
+            section == "configuration"
+            and isinstance(data, dict)
+            and isinstance(data.get("web_analytics_user_column"), dict)
+            and data["web_analytics_user_column"].get("available") is False
+        )
+        available = data is not None and not unavailable_configuration
         if section == "prior_run_history" and _has_sample_provenance(data):
             authority = "sample"
         elif section == "prior_run_history":
@@ -257,7 +275,11 @@ def register_context_evidence(investigation_store, context: InvestigationContext
             authority=authority,
             data=data,
             truncated=section in context.truncated_sections,
-            error=None if available else "The initial context did not contain this evidence.",
+            error=(
+                "The configuration read failed."
+                if unavailable_configuration
+                else None if available else "The initial context did not contain this evidence."
+            ),
         )
         investigation_store.register_evidence(context.identity.investigation_id, item)
         registered.append(item.reference)
@@ -318,14 +340,32 @@ def _filter_resolution_context(source: dict[str, Any]) -> dict[str, Any]:
 
 
 def _allowlisted_configuration(target: Any, configuration: Any) -> dict[str, Any]:
-    if not isinstance(target, dict) or target.get("pipeline_id") != "pl_web_analytics":
+    if not _is_web_analytics_target(target):
         return {}
     if not isinstance(configuration, dict):
-        return {}
+        return {"web_analytics_user_column": {"available": False, "error": "The configuration read failed."}}
     setting = configuration.get("web_analytics_user_column")
+    if not isinstance(setting, dict) and configuration.get("key") == "web_analytics_user_column":
+        setting = configuration
     if not isinstance(setting, dict):
-        return {}
-    return {"web_analytics_user_column": _remove_keys(setting, _SECRET_KEYS)}
+        return {"web_analytics_user_column": {"available": False, "error": "The configuration read failed."}}
+    allowed = {key: setting[key] for key in ("key", "exists", "value", "effective_value", "available", "error") if key in setting}
+    if allowed.get("available") is False:
+        allowed.setdefault("error", "The configuration read failed.")
+    else:
+        allowed["available"] = True
+        if allowed.get("exists") is False:
+            allowed.setdefault("effective_value", "user_uuid")
+        elif allowed.get("exists") is True:
+            allowed.setdefault("effective_value", allowed.get("value"))
+    return {"web_analytics_user_column": allowed}
+
+
+def _is_web_analytics_target(target: Any) -> bool:
+    target = _plain(target)
+    return isinstance(target, dict) and (
+        target.get("pipeline_id") == "pl_web_analytics" or target.get("dag_id") == "web_analytics"
+    )
 
 
 def _resolution_configuration_is_allowed(target: Any, configuration: dict[str, Any]) -> bool:
@@ -357,6 +397,8 @@ def _contains_triage_conclusion(value: Any) -> bool:
 def _is_excluded_key(key: str, excluded: set[str]) -> bool:
     normalized = key.lower()
     if normalized in excluded:
+        return True
+    if excluded is _TRIAGE_ONLY_KEYS and "triage" in normalized:
         return True
     if excluded is _SECRET_KEYS:
         return any(term in normalized for term in excluded)

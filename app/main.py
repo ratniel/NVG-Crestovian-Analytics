@@ -83,6 +83,13 @@ def create_app(*, worker=None, adapter=None, runner=None, resolver_transport=Non
     def incidents(limit: int = Query(default=100, ge=1, le=500)):
         return [incident_view(worker, incident) for incident in worker.list_incidents(limit)]
 
+    @app.get('/incident-summaries')
+    def incident_summaries(limit: int = Query(default=100, ge=1, le=500)):
+        return [
+            {**summary, 'phoenix_url': 'http://localhost:6006/'}
+            for summary in worker.list_incident_summaries(limit)
+        ]
+
     @app.get('/incidents/{incident_id}')
     def incident(incident_id: str):
         return incident_view(worker, worker.get_incident(incident_id))

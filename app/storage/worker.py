@@ -145,6 +145,99 @@ class Worker:
             rows = connection.execute('SELECT incident_id FROM incidents ORDER BY updated_at DESC LIMIT %s', (limit,)).fetchall()
             return [self._incident(connection, row['incident_id']) for row in rows]
 
+    def list_incident_summaries(self, limit=100):
+        """Return bounded dashboard data with a fixed number of batched reads."""
+        if not 1 <= limit <= 500:
+            raise ValueError('The limit must be between 1 and 500')
+        with self.store.transaction() as connection:
+            incidents = connection.execute(
+                'SELECT incident_id, status, document, updated_at FROM incidents ORDER BY updated_at DESC LIMIT %s',
+                (limit,),
+            ).fetchall()
+            if not incidents:
+                return []
+            incident_ids = [row['incident_id'] for row in incidents]
+            events = connection.execute(
+                '''SELECT DISTINCT ON (incident_id) incident_id, document FROM events
+                   WHERE incident_id = ANY(%s) ORDER BY incident_id, captured_at DESC''',
+                (incident_ids,),
+            ).fetchall()
+            activities = connection.execute(
+                '''SELECT DISTINCT ON (incident_id) incident_id, document FROM activity
+                   WHERE incident_id = ANY(%s) ORDER BY incident_id, activity_id DESC''',
+                (incident_ids,),
+            ).fetchall()
+            plans = connection.execute(
+                '''SELECT DISTINCT ON (p.incident_id) p.incident_id, p.document, p.status
+                   FROM plans AS p
+                   LEFT JOIN LATERAL (
+                       SELECT activity_id FROM activity
+                       WHERE incident_id=p.incident_id
+                         AND document->>'plan_id'=p.plan_id
+                         AND document->>'version'=p.version::text
+                       ORDER BY activity_id DESC LIMIT 1
+                   ) AS latest ON TRUE
+                   WHERE p.incident_id = ANY(%s)
+                   ORDER BY p.incident_id, latest.activity_id DESC NULLS LAST, p.version DESC, p.plan_id''',
+                (incident_ids,),
+            ).fetchall()
+            limits = connection.execute(
+                'SELECT incident_id, agent, model_requests, tool_calls FROM agent_limits WHERE incident_id = ANY(%s)',
+                (incident_ids,),
+            ).fetchall()
+            calls = connection.execute(
+                '''SELECT incident_id, agent, count(*) AS count, sum(maximum_cost) AS reserved_cost,
+                          sum(actual_cost) AS actual_cost FROM model_calls
+                   WHERE incident_id = ANY(%s) GROUP BY incident_id, agent''',
+                (incident_ids,),
+            ).fetchall()
+
+            latest_event = {row['incident_id']: row['document'] for row in events}
+            latest_activity = {row['incident_id']: row['document'] for row in activities}
+            selected_plan = {}
+            for row in plans:
+                plan = dict(row['document'])
+                plan['status'] = row['status']
+                selected_plan[row['incident_id']] = plan
+            usage = {
+                incident_id: {
+                    agent: {
+                        'model_requests': 0,
+                        'tool_calls': 0,
+                        'model_calls': 0,
+                        'reserved_cost': 0.0,
+                        'actual_cost': 0.0,
+                    }
+                    for agent in ('triage', 'resolve')
+                }
+                for incident_id in incident_ids
+            }
+            for row in limits:
+                usage[row['incident_id']][row['agent']].update(
+                    model_requests=row['model_requests'], tool_calls=row['tool_calls']
+                )
+            for row in calls:
+                usage[row['incident_id']][row['agent']].update(
+                    model_calls=row['count'],
+                    reserved_cost=float(row['reserved_cost'] or 0),
+                    actual_cost=float(row['actual_cost'] or 0),
+                )
+            summaries = []
+            for row in incidents:
+                incident_id = row['incident_id']
+                summary = dict(row['document'])
+                summary.update(
+                    incident_id=incident_id,
+                    status=row['status'],
+                    updated_at=row['updated_at'],
+                    latest_event=latest_event.get(incident_id),
+                    latest_activity=latest_activity.get(incident_id),
+                    selected_plan=selected_plan.get(incident_id),
+                    agent_usage=usage[incident_id],
+                )
+                summaries.append(summary)
+            return summaries
+
     def record_activity(self, incident_id, document):
         with self.store.transaction() as connection:
             self._activity(connection, incident_id, document)
@@ -181,6 +274,14 @@ class Worker:
             return row
 
     def create_plan(self, plan: RecoveryPlan):
+        return self._create_plan(plan, assessment_id=None)
+
+    def create_plan_with_assessment(self, plan: RecoveryPlan, assessment_id: str):
+        if not assessment_id:
+            raise ValueError('A resolution assessment ID is required')
+        return self._create_plan(plan, assessment_id=assessment_id)
+
+    def _create_plan(self, plan: RecoveryPlan, *, assessment_id: str | None):
         plan = RecoveryPlan.model_validate(plan)
         document = redact(plan.model_dump(mode='json'))
         with self.store.transaction() as connection:
@@ -189,10 +290,37 @@ class Worker:
                 raise KeyError(plan.incident_id)
             if incident['target_key'] != plan.target.task_key():
                 raise ConflictError('The plan does not identify the incident task')
+            assessment = None
+            if assessment_id is not None:
+                assessment = connection.execute(
+                    '''SELECT assessments.assessment_id, assessments.incident_id, assessments.investigation_id,
+                              assessments.document, investigations.agent
+                       FROM assessments JOIN investigations USING (investigation_id)
+                       WHERE assessments.assessment_id=%s FOR UPDATE OF assessments''',
+                    (assessment_id,),
+                ).fetchone()
+                assessment_identity = assessment['document'].get('identity', {}) if assessment else {}
+                if (
+                    assessment is None
+                    or assessment['incident_id'] != plan.incident_id
+                    or assessment['agent'] != 'resolve'
+                    or assessment_identity.get('assessment_id') != assessment_id
+                    or assessment_identity.get('incident_id') != plan.incident_id
+                    or assessment_identity.get('investigation_id') != assessment['investigation_id']
+                    or assessment['document'].get('target') != plan.target.model_dump(mode='json')
+                ):
+                    raise ConflictError('The plan requires a matching resolution assessment')
             existing = connection.execute('SELECT document FROM plans WHERE plan_id=%s AND version=%s', (plan.plan_id, plan.version)).fetchone()
             if existing:
                 if existing['document'] != document:
                     raise ConflictError('A stored plan version is immutable')
+                if assessment_id is not None:
+                    link = connection.execute(
+                        'SELECT assessment_id FROM plan_assessments WHERE plan_id=%s AND version=%s',
+                        (plan.plan_id, plan.version),
+                    ).fetchone()
+                    if link is None or link['assessment_id'] != assessment_id:
+                        raise ConflictError('The stored plan assessment link is immutable')
                 return existing['document']
             prior_owner = connection.execute('SELECT incident_id FROM plans WHERE plan_id=%s LIMIT 1', (plan.plan_id,)).fetchone()
             if prior_owner and prior_owner['incident_id'] != plan.incident_id:
@@ -201,6 +329,19 @@ class Worker:
             if latest is not None and plan.version <= latest:
                 raise ConflictError('The plan version must increase')
             connection.execute('INSERT INTO plans VALUES (%s,%s,%s,%s,%s)', (plan.plan_id, plan.version, plan.incident_id, plan.status, Jsonb(document)))
+            if assessment is not None:
+                prior_link = connection.execute(
+                    'SELECT plan_id, version FROM plan_assessments WHERE assessment_id=%s',
+                    (assessment_id,),
+                ).fetchone()
+                if prior_link:
+                    raise ConflictError('The resolution assessment already identifies another plan')
+                connection.execute(
+                    '''INSERT INTO plan_assessments
+                       (plan_id, version, incident_id, investigation_id, assessment_id)
+                       VALUES (%s, %s, %s, %s, %s)''',
+                    (plan.plan_id, plan.version, plan.incident_id, assessment['investigation_id'], assessment_id),
+                )
             self._activity(connection, plan.incident_id, {'kind': 'plan', 'plan_id': plan.plan_id, 'version': plan.version})
             return document
 
@@ -213,6 +354,15 @@ class Worker:
         document['status'] = row['status']
         return document
 
+    def _lock_plan_in_incident_order(self, connection, plan_id, version):
+        owner = connection.execute(
+            'SELECT incident_id FROM plans WHERE plan_id=%s AND version=%s', (plan_id, version)
+        ).fetchone()
+        if owner is None:
+            raise KeyError((plan_id, version))
+        connection.execute('SELECT incident_id FROM incidents WHERE incident_id=%s FOR UPDATE', (owner['incident_id'],))
+        return self._plan(connection, plan_id, version, lock=True)
+
     def get_plan(self, plan_id, version=None):
         with self.store.transaction() as connection:
             if version is None:
@@ -223,7 +373,10 @@ class Worker:
 
     def save_plan(self, plan_id, version):
         with self.store.transaction() as connection:
-            plan = self._plan(connection, plan_id, version, lock=True)
+            plan = self._lock_plan_in_incident_order(connection, plan_id, version)
+            latest = connection.execute('SELECT max(version) AS version FROM plans WHERE plan_id=%s', (plan_id,)).fetchone()['version']
+            if latest != version:
+                raise ConflictError('Only the latest stored version can be saved')
             if plan['status'] == 'needs_review' and not plan['executable']:
                 self._activity(connection, plan['incident_id'], {'kind': 'saved', 'plan_id': plan_id, 'version': version})
             if plan['status'] in {'pending_approval', 'saved'}:
@@ -234,9 +387,12 @@ class Worker:
 
     def reject_plan(self, plan_id, version):
         with self.store.transaction() as connection:
-            plan = self._plan(connection, plan_id, version, lock=True)
+            plan = self._lock_plan_in_incident_order(connection, plan_id, version)
             if plan['status'] == 'rejected':
                 return plan
+            latest = connection.execute('SELECT max(version) AS version FROM plans WHERE plan_id=%s', (plan_id,)).fetchone()['version']
+            if latest != version:
+                raise ConflictError('Only the latest stored version can be rejected')
             if plan['status'] not in {'pending_approval', 'saved', 'needs_review'}:
                 raise ConflictError('Only a plan awaiting review can be rejected')
             approval = connection.execute('SELECT 1 FROM approvals WHERE plan_id=%s AND version=%s', (plan_id, version)).fetchone()
@@ -260,7 +416,7 @@ class Worker:
         if not request_id or not prior_assessment_id:
             raise ValueError("A new request ID and prior assessment ID are required")
         with self.store.transaction() as connection:
-            plan = self._plan(connection, plan_id, version, lock=True)
+            plan = self._lock_plan_in_incident_order(connection, plan_id, version)
             identity, created = InvestigationStore.create_resolution_again_on(
                 connection,
                 incident_id=plan['incident_id'],
@@ -358,7 +514,7 @@ class Worker:
             raise ValueError('Reviewer name must contain 1 to 120 characters')
         now = utc_time(now)
         with self.store.transaction() as connection:
-            plan = self._plan(connection, plan_id, version, lock=True)
+            plan = self._lock_plan_in_incident_order(connection, plan_id, version)
             existing = connection.execute('SELECT document FROM approvals WHERE plan_id=%s AND version=%s', (plan_id, version)).fetchone()
             if existing:
                 return {'plan': plan, 'approval': existing['document']}
@@ -384,7 +540,7 @@ class Worker:
         now = utc_time(now)
         operation_key = json.dumps([plan_id, version, operation_id], separators=(',', ':'))
         with self.store.transaction() as connection:
-            plan = self._plan(connection, plan_id, version, lock=True)
+            plan = self._lock_plan_in_incident_order(connection, plan_id, version)
             existing = connection.execute('SELECT document FROM operations WHERE operation_key=%s', (operation_key,)).fetchone()
             if existing:
                 return {'submit': False, 'operation': existing['document']}
