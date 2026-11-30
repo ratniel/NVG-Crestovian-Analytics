@@ -1,6 +1,7 @@
-from uuid import uuid4
-from decimal import Decimal
+import os
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -15,7 +16,7 @@ from app.storage.worker import ConflictError
 @pytest.fixture
 def investigation_store():
     store = Store(
-        "postgresql://airflow:airflow@localhost:5432/airflow",
+        os.getenv("TEST_DATABASE_URL", "postgresql://airflow:airflow@localhost:5432/airflow"),
         schema="test_foundation_" + uuid4().hex,
     )
     store.initialize()
