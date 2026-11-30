@@ -4,9 +4,10 @@
 
 - Branch: `codex/triage-runtime`.
 - Worktree: `/Users/ratniel/.codex/worktrees/3d55/NVG-Crestovian-Analytics`.
-- Foundation baseline: `77f2609150e4087afdc14341800575dc4331cdda`.
-- Foundation changes: `10313213336d9028e9c92df748f38f4c7dbb01a7`, `d97111b4e56d17f9e7a53c9727f2ca802d11c6d7`, `e800560937cf3732c737cd5f79a7e28d03225a21`, `b5f2331ef5d0445eada9e035eb1151533a865712`.
-- Triage runtime: `8a14224a91c5793effe88e22e21286be44e2983f`.
+- Foundation base: `81c34a6e10ab5d441cbb0037843009901ba7b494`.
+- Runtime: `616764c195f5d3e15d44567990f04a729cc512a1`.
+- Boundary regression checks: `d0df2aaff0f7b7305e99128dadd571452e2f5aa0`.
+- Handoff: `a2c9c229cbfd1d4f4a665e434bf62ef48d952398` before this update.
 - Do not push or merge this branch.
 
 ## Files
@@ -41,6 +42,9 @@ It does not create a recovery plan.
 Pass `reviewer_feedback` and `previous_resolution` only from the stored reviewer job.
 Do not add them to `ResolveRequest`.
 Use the resolution workflow to create a plan from the stored assessment.
+The runner copies only cited tool evidence from the linked triage assessment into resolution context.
+It keeps current catalog and state references from the resolution context.
+It does not pass triage conclusions.
 
 `AgentRunner.resolve(...)` remains for callers that need a `RecoveryPlan`.
 It stores the assessment before it prepares the plan.
@@ -57,6 +61,8 @@ The final request exposes only `record_assessment`.
 ## Safety and observability
 
 The runner checks provider URL, model, token limit, streaming mode, and request size.
+It reads at most 131072 response bytes.
+It records an oversized response as unknown usage and keeps the reserved cost.
 It redacts credentials from model inputs and traces.
 The daily ledger uses the existing `$3.00` UTC-day budget.
 Phoenix spans include the incident, investigation, and call IDs.
@@ -67,13 +73,15 @@ It does not receive the triage decision.
 The evidence tool stores each read with a stable reference.
 It keeps backend log cursors when it bounds log text.
 A repeated request ID returns its stored assessment without a provider call.
+Triage rejects source, configuration, and schema reads at the runtime boundary.
+The runtime uses the foundation assessment-reasoning validator.
+It validates policy-adjusted citations against registered evidence.
 
 ## Checks and limits
 
-The combined offline suite passed 52 tests.
-Three evaluation cases could not start because their fixture requires PostgreSQL.
-The sandbox denied access to local PostgreSQL on port 5432.
-Run the PostgreSQL checks with the permitted isolated test database.
+The combined offline suite passed 64 tests.
+PostgreSQL checks did not run because `TEST_DATABASE_URL` was not set.
+Set it to the isolated test database before those checks.
 No live model or Airflow check ran.
 No stack started or stopped.
 The supplied `airflow/` and `mock_data/` files did not change.
