@@ -10,6 +10,7 @@ It keeps the selected incident when the incident stays in the active tab.
 The public `/triage` route stores the triage assessment.
 The worker sends accepted triage cases to the private resolution service.
 The resolver stores each plan with its assessment link in one transaction.
+The plan reader returns the linked assessment ID for the exact version.
 The resolver does not execute a recovery action.
 The reviewer route rejects the selected plan and queues one new investigation.
 
@@ -42,9 +43,8 @@ JavaScript syntax checks passed.
 The PostgreSQL service test could not run because the sandbox blocked the local database connection.
 The live Airflow service and live model provider were not checked.
 
-## Blocker
+## Integration fix
 
-`Worker.get_plan()` does not return the linked resolution assessment ID.
-The reviewer retry route needs this ID.
-It returns `409` until the shared storage reader returns the ID.
-The route does not add a second SQL query.
+The reviewer retry route reads the exact assessment ID from `Worker.get_plan()`.
+The selected-plan summary also returns this ID.
+Commit `79f9154` adds both fields in shared storage.

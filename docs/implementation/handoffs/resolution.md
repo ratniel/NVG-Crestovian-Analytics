@@ -19,8 +19,9 @@ It calls `Worker.create_plan_with_assessment` once.
 That foundation call stores the plan and assessment link atomically.
 It checks the incident, resolution agent, target, and investigation identity.
 The result carries the exact `assessment_id` for the plan version.
-The foundation has no read method for the stored plan link.
-Service work must add a shared read method before plan lookup by version.
+The shared `Worker.get_plan(plan_id, version)` result returns that exact ID.
+The batched selected-plan summary also returns the ID.
+The integration added both read fields in commit `79f9154`.
 
 ## Recovery
 

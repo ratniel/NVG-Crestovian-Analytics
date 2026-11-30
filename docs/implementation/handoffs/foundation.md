@@ -6,6 +6,7 @@
 - Worktree: `/Users/ratniel/.codex/worktrees/d4f6/NVG-Crestovian-Analytics`.
 - Baseline commit: `39877292b540be700c873a985238f5c0a986c0c9`.
 - Final implementation commit: `dfe70d79a8250b9eb60a9b043631515d005c6a04`.
+- Final handoff commit: `eef308c84d29f774aee43b54459bc640f2aa7bd9`.
 
 ## Shared context
 
@@ -83,6 +84,7 @@ Worker.reject_plan_and_queue_resolution(
 
 Worker.create_plan_with_assessment(plan, assessment_id) -> dict
 Worker.list_incident_summaries(limit=100) -> list[dict]
+Worker.get_plan(plan_id, version=None) -> dict
 ```
 
 `Worker.create_plan_with_assessment` stores the plan and its resolution assessment link in one transaction.
@@ -90,8 +92,11 @@ It checks the assessment agent, incident, investigation identity, and target.
 Each assessment can identify one plan version.
 `Worker.list_incident_summaries` returns at most 500 records with the latest event, activity, plan, and usage.
 It uses batched reads and does not return full incident histories.
+Each selected plan includes its linked `assessment_id`, or `null` when it has no link.
 The `GET /incident-summaries` route uses this summary interface.
 The dashboard uses this route.
+`Worker.get_plan` returns the exact version's `assessment_id` at the top level.
+The integration added this read field in commit `79f9154`.
 
 `Worker.reject_plan_and_queue_resolution` rejects the exact latest unapproved plan.
 It stores the feedback and prior assessment link.
@@ -135,6 +140,7 @@ The storage tests cover request limits, daily budget rollback, evidence limits, 
 The storage and service tests could not connect to PostgreSQL.
 The sandbox blocked the connection to `127.0.0.1:5432`.
 The tests stopped before database initialization.
+The integration test for exact plan-version links also needs the isolated test database.
 No stack was started or stopped.
 No supplied `airflow/` or `mock_data/` file changed.
 Run the storage checks with the permitted isolated PostgreSQL test database.
