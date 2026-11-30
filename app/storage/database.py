@@ -123,6 +123,8 @@ class Store:
                     request_id text,
                     reviewer_feedback text,
                     prior_assessment_id text,
+                    source_plan_id text,
+                    source_plan_version integer,
                     status text NOT NULL DEFAULT 'active',
                     model_requests integer NOT NULL DEFAULT 0,
                     evidence_reads integer NOT NULL DEFAULT 0,
@@ -131,6 +133,8 @@ class Store:
                 );
                 ALTER TABLE investigations ADD COLUMN IF NOT EXISTS reviewer_feedback text;
                 ALTER TABLE investigations ADD COLUMN IF NOT EXISTS prior_assessment_id text;
+                ALTER TABLE investigations ADD COLUMN IF NOT EXISTS source_plan_id text;
+                ALTER TABLE investigations ADD COLUMN IF NOT EXISTS source_plan_version integer;
                 ALTER TABLE investigations ADD COLUMN IF NOT EXISTS evidence_reads integer NOT NULL DEFAULT 0;
                 CREATE TABLE IF NOT EXISTS investigation_model_requests (
                     investigation_id text NOT NULL REFERENCES investigations,

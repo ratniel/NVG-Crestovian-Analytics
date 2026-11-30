@@ -107,10 +107,11 @@ class InvestigationContext(BaseModel):
     target: dict[str, Any] | None = None
     catalog: dict[str, Any] | None = None
     original_observation: dict[str, Any] | None = None
-    attempt_history: list[dict[str, Any]] = Field(default_factory=list)
-    prior_run_history: list[dict[str, Any]] = Field(default_factory=list, max_length=7)
+    attempt_history: list[dict[str, Any]] | None = None
+    prior_run_history: list[dict[str, Any]] | None = Field(default=None, max_length=7)
     fresh_state: dict[str, Any] | None = None
     remaining_requests: int = Field(ge=0)
+    evidence_refs: dict[str, str] = Field(default_factory=dict)
     truncated_sections: list[str] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list)
     investigation_question: str | None = None
@@ -151,8 +152,8 @@ def build_initial_context(
         "target": target,
         "catalog": catalog,
         "original_observation": original_observation,
-        "attempt_history": attempt_history or [],
-        "prior_run_history": (prior_run_history or [])[:7],
+        "attempt_history": attempt_history,
+        "prior_run_history": None if prior_run_history is None else prior_run_history[:7],
         "fresh_state": fresh_state,
         "remaining_requests": remaining_requests,
         "evidence": evidence or [],
@@ -193,6 +194,10 @@ def build_initial_context(
     if facts_truncated:
         truncated_sections.append("gathered_facts")
     plain_source["truncated_sections"] = truncated_sections
+    plain_source["evidence_refs"] = {
+        section: "context:" + section
+        for section in _INITIAL_EVIDENCE_SECTIONS
+    }
     return InvestigationContext.model_validate({"identity": identity, **plain_source})
 
 
@@ -218,6 +223,73 @@ def register_initial_evidence(
         truncated=truncated,
         error=error,
     )
+
+
+_INITIAL_EVIDENCE_SECTIONS = {
+    "target": ("selected-target", "verified"),
+    "catalog": ("trusted-catalog", "verified"),
+    "original_observation": ("captured-event", "reported"),
+    "attempt_history": ("captured-attempt-history", "reported"),
+    "prior_run_history": ("pipeline-run-history", "sample"),
+    "fresh_state": ("airflow-current-state", "verified"),
+    "investigation_question": ("triage-investigation-question", "reported"),
+    "configuration": ("allowlisted-configuration", "verified"),
+    "reviewer_feedback": ("reviewer-feedback", "reported"),
+    "previous_resolution": ("stored-resolution-record", "verified"),
+}
+
+
+def register_context_evidence(investigation_store, context: InvestigationContext) -> list[str]:
+    """Persist each supplied context section under a stable citation reference."""
+    registered = []
+    for section, (source, authority) in _INITIAL_EVIDENCE_SECTIONS.items():
+        data = getattr(context, section)
+        available = data is not None
+        if section == "prior_run_history" and _has_sample_provenance(data):
+            authority = "sample"
+        elif section == "prior_run_history":
+            authority = "reported"
+        item = EvidenceItem(
+            reference=context.evidence_refs[section],
+            source=source,
+            observed_at=_section_time(data),
+            available=available,
+            authority=authority,
+            data=data,
+            truncated=section in context.truncated_sections,
+            error=None if available else "The initial context did not contain this evidence.",
+        )
+        investigation_store.register_evidence(context.identity.investigation_id, item)
+        registered.append(item.reference)
+    for item in [*context.evidence, *context.gathered_facts]:
+        investigation_store.register_evidence(context.identity.investigation_id, item)
+        registered.append(item.reference)
+    return registered
+
+
+def _section_time(data: Any) -> datetime | None:
+    if not isinstance(data, dict):
+        return None
+    for field in ("observed_at", "timestamp", "completed_at"):
+        value = data.get(field)
+        if isinstance(value, datetime) and value.tzinfo is not None:
+            return value
+        if isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if parsed.tzinfo is not None:
+                return parsed
+    return None
+
+
+def _has_sample_provenance(data: Any) -> bool:
+    if isinstance(data, dict):
+        return data.get("authority") == "sample" or data.get("source") == "sample-data"
+    if isinstance(data, list):
+        return any(_has_sample_provenance(item) for item in data)
+    return False
 
 
 def _filter_resolution_context(source: dict[str, Any]) -> dict[str, Any]:

@@ -8,6 +8,7 @@ from app.agents.context import (
     InvestigationIdentity,
     StoredAssessment,
     build_initial_context,
+    register_context_evidence,
     register_initial_evidence,
 )
 
@@ -92,6 +93,41 @@ def test_context_marks_bounded_sources_and_evidence():
     assert context.original_observation["error_message"].endswith("[truncated]")
     assert context.evidence[0].truncated is True
     assert "excerpt" in context.evidence[0].data
+
+
+def test_initial_sections_receive_stable_citation_references():
+    identity = InvestigationIdentity(
+        incident_id="incident-1", investigation_id="investigation-1", agent="triage"
+    )
+    context = build_initial_context(
+        identity=identity,
+        target={"dag_id": "orders", "run_id": "run-1"},
+        catalog={"pipeline_id": "pl_orders", "owner": "data"},
+        original_observation={"error_message": "timeout"},
+        remaining_requests=3,
+    )
+
+    class EvidenceRecorder:
+        def __init__(self):
+            self.items = []
+
+        def register_evidence(self, investigation_id, evidence):
+            self.items.append((investigation_id, evidence))
+
+    recorder = EvidenceRecorder()
+    references = register_context_evidence(recorder, context)
+    assert "context:catalog" in references
+    assert "context:original_observation" in references
+    assert recorder.items[1][1].reference == "context:catalog"
+    assert recorder.items[3][1].available is False
+    empty_history_context = build_initial_context(
+        identity=identity,
+        remaining_requests=3,
+        attempt_history=[],
+    )
+    empty_history_recorder = EvidenceRecorder()
+    register_context_evidence(empty_history_recorder, empty_history_context)
+    assert empty_history_recorder.items[3][1].available is True
 
 
 def test_stored_assessment_enforces_agent_specific_reasoning_limits():

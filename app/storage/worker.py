@@ -9,6 +9,8 @@ from app.domain.models import AttemptRecord, PipelineEvent, RecoveryPlan, TaskSn
 from app.domain.policy import event_route, get_policy
 from app.observability.redaction import redact
 from app.storage.database import Store
+from app.storage.investigations import InvestigationStore
+from app.agents.context import InvestigationIdentity
 
 
 class ConflictError(ValueError):
@@ -245,6 +247,94 @@ class Worker:
             plan['status'] = 'rejected'
             return plan
 
+    def reject_plan_and_queue_resolution(
+        self,
+        *,
+        plan_id: str,
+        version: int,
+        request_id: str,
+        prior_assessment_id: str,
+        reviewer_feedback: str | None = None,
+    ) -> tuple[InvestigationIdentity, bool]:
+        """Reject an unapproved current plan and queue one new investigation atomically."""
+        if not request_id or not prior_assessment_id:
+            raise ValueError("A new request ID and prior assessment ID are required")
+        with self.store.transaction() as connection:
+            plan = self._plan(connection, plan_id, version, lock=True)
+            identity, created = InvestigationStore.create_resolution_again_on(
+                connection,
+                incident_id=plan['incident_id'],
+                request_id=request_id,
+                prior_assessment_id=prior_assessment_id,
+                reviewer_feedback=reviewer_feedback,
+                source_plan_id=plan_id,
+                source_plan_version=version,
+            )
+            if not created:
+                if plan['status'] != 'rejected':
+                    raise ConflictError('The request ID does not match a rejected plan')
+                job_id = 'resolve:' + request_id
+                expected_job = self._resolution_again_job(
+                    request_id, prior_assessment_id, reviewer_feedback, plan_id, version,
+                    identity.investigation_id,
+                )
+                queued = connection.execute(
+                    'SELECT incident_id, kind, document FROM jobs WHERE job_id=%s',
+                    (job_id,),
+                ).fetchone()
+                if queued is None or (queued['incident_id'], queued['kind'], queued['document']) != (
+                    plan['incident_id'], 'resolve', expected_job,
+                ):
+                    raise ConflictError('The resolution request has no matching queued job')
+                return identity, False
+            latest = connection.execute(
+                'SELECT max(version) AS version FROM plans WHERE plan_id=%s',
+                (plan_id,),
+            ).fetchone()['version']
+            if latest != version:
+                raise ConflictError('The selected plan version is no longer current')
+            approval = connection.execute(
+                'SELECT 1 FROM approvals WHERE plan_id=%s AND version=%s FOR UPDATE',
+                (plan_id, version),
+            ).fetchone()
+            if approval:
+                raise ConflictError('An approved plan cannot be rejected')
+            if plan['status'] not in {'pending_approval', 'saved', 'needs_review'}:
+                raise ConflictError('Only an unapproved plan awaiting review can be rejected')
+            connection.execute(
+                "UPDATE plans SET status='rejected' WHERE plan_id=%s AND version=%s",
+                (plan_id, version),
+            )
+            self._activity(connection, plan['incident_id'], {
+                'kind': 'rejected', 'plan_id': plan_id, 'version': version,
+            })
+            job_id = 'resolve:' + request_id
+            job_document = self._resolution_again_job(
+                request_id, prior_assessment_id, reviewer_feedback, plan_id, version,
+                identity.investigation_id,
+            )
+            self._queue(connection, job_id, plan['incident_id'], 'resolve', job_document)
+            queued = connection.execute(
+                'SELECT incident_id, kind, document FROM jobs WHERE job_id=%s',
+                (job_id,),
+            ).fetchone()
+            if queued is None or (queued['incident_id'], queued['kind'], queued['document']) != (
+                plan['incident_id'], 'resolve', job_document,
+            ):
+                raise ConflictError('The resolution request ID already identifies different data')
+            return identity, created
+
+    @staticmethod
+    def _resolution_again_job(request_id, assessment_id, feedback, plan_id, version, investigation_id):
+        return {
+            'request_id': request_id,
+            'prior_assessment_id': assessment_id,
+            'reviewer_feedback': feedback,
+            'plan_id': plan_id,
+            'plan_version': version,
+            'investigation_id': investigation_id,
+        }
+
     def _execution_error(self, connection, plan):
         policy = get_policy(plan.pipeline_type)
         if policy is None:
@@ -378,7 +468,17 @@ class Worker:
             rows = connection.execute("SELECT document FROM operations WHERE resource_key=%s AND kind='rerun_task' ORDER BY created_at", (target.task_key(),)).fetchall()
             return [row['document'] for row in rows]
 
-    def reserve_model_call(self, call_id, incident_id, agent, maximum_cost, now=None):
+    def reserve_model_call(
+        self,
+        call_id,
+        incident_id,
+        agent,
+        maximum_cost,
+        now=None,
+        *,
+        investigation_id=None,
+        request_limit=None,
+    ):
         if maximum_cost is None:
             raise BudgetExceeded('Model pricing is missing')
         maximum_cost = Decimal(str(maximum_cost))
@@ -394,16 +494,33 @@ class Worker:
             connection.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', ('model:' + call_id,))
             existing = connection.execute('SELECT * FROM model_calls WHERE call_id=%s', (call_id,)).fetchone()
             if existing:
-                if (existing['incident_id'], existing['agent'], existing['maximum_cost']) != (incident_id, agent, maximum_cost):
+                if (existing['incident_id'], existing['agent'], existing['maximum_cost'], existing['investigation_id']) != (incident_id, agent, maximum_cost, investigation_id):
                     raise ConflictError('The model call ID already has a different reservation')
                 return {**existing['document'], 'new_reservation': False}
+            if investigation_id is not None:
+                if request_limit is None:
+                    raise ValueError('Investigation calls require a request limit')
+                investigation = connection.execute(
+                    'SELECT incident_id, agent FROM investigations WHERE investigation_id=%s FOR UPDATE',
+                    (investigation_id,),
+                ).fetchone()
+                if investigation is None or (investigation['incident_id'], investigation['agent']) != (incident_id, agent):
+                    raise ValueError('Model call does not match its investigation')
+                request = InvestigationStore._reserve_model_request_on(
+                    connection,
+                    investigation_id=investigation_id,
+                    call_id=call_id,
+                    request_limit=request_limit,
+                )
+                if not request['new_request']:
+                    raise ConflictError('The model request ID already belongs to another call')
             connection.execute('INSERT INTO budget_days (day) VALUES (%s) ON CONFLICT DO NOTHING', (day,))
             budget = connection.execute('SELECT committed FROM budget_days WHERE day=%s FOR UPDATE', (day,)).fetchone()
             if budget['committed'] + maximum_cost > self.daily_budget:
                 raise BudgetExceeded('The shared UTC daily model budget is exhausted')
             requested_at = now.isoformat()
-            document = {'call_id': call_id, 'day': day.isoformat(), 'requested_at': requested_at, 'incident_id': incident_id, 'agent': agent, 'maximum_cost': str(maximum_cost), 'actual_cost': None, 'status': 'reserved', 'usage': None}
-            connection.execute('INSERT INTO model_calls (call_id,day,requested_at,incident_id,agent,maximum_cost,document) VALUES (%s,%s,%s,%s,%s,%s,%s)', (call_id, day, now, incident_id, agent, maximum_cost, Jsonb(document)))
+            document = {'call_id': call_id, 'day': day.isoformat(), 'requested_at': requested_at, 'incident_id': incident_id, 'investigation_id': investigation_id, 'agent': agent, 'maximum_cost': str(maximum_cost), 'actual_cost': None, 'status': 'reserved', 'usage': None}
+            connection.execute('INSERT INTO model_calls (call_id,day,requested_at,incident_id,agent,investigation_id,maximum_cost,document) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)', (call_id, day, now, incident_id, agent, investigation_id, maximum_cost, Jsonb(document)))
             connection.execute('UPDATE budget_days SET committed=committed+%s WHERE day=%s', (maximum_cost, day))
             return {**document, 'new_reservation': True}
 

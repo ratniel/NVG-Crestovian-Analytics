@@ -14,6 +14,22 @@ MODEL_INPUT_BYTE_LIMIT = 24000
 MODEL_OUTPUT_TOKEN_LIMIT = 2048
 
 
+def request_limit_for(agent: str) -> int:
+    if agent == "triage":
+        return TRIAGE_REQUEST_LIMIT
+    if agent == "resolve":
+        return RESOLUTION_REQUEST_LIMIT
+    raise ValueError("Unknown investigation agent")
+
+
+def evidence_read_limit_for(agent: str) -> int:
+    if agent == "triage":
+        return TRIAGE_READ_LIMIT
+    if agent == "resolve":
+        return RESOLUTION_READ_LIMIT
+    raise ValueError("Unknown investigation agent")
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str = "postgresql://airflow:airflow@localhost:5432/airflow"

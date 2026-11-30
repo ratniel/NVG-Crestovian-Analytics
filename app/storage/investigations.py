@@ -5,6 +5,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from app.agents.context import EvidenceItem, InvestigationIdentity
+from app.config import evidence_read_limit_for, request_limit_for
 from app.domain.errors import IdempotencyConflict, RequestLimitExceeded
 
 
@@ -22,8 +23,10 @@ class InvestigationStore:
         request_id: str | None = None,
         investigation_id: str | None = None,
     ) -> tuple[InvestigationIdentity, bool]:
-        if not incident_id or not agent:
+        if not incident_id or agent not in {"triage", "resolve"}:
             raise ValueError("Incident and agent are required")
+        if request_id == "":
+            raise ValueError("Request ID cannot be empty")
         candidate_id = investigation_id or uuid4().hex
         with self.store.transaction() as connection:
             if request_id is not None:
@@ -34,7 +37,7 @@ class InvestigationStore:
                 if existing:
                     if existing["agent"] != agent:
                         raise IdempotencyConflict("Request ID is already used by another agent")
-                    return self._identity(existing), False
+                    return self.identity_from_row(existing), False
             row = connection.execute(
                 """
                 INSERT INTO investigations (investigation_id, incident_id, agent, request_id)
@@ -45,59 +48,54 @@ class InvestigationStore:
                 (candidate_id, incident_id, agent, request_id),
             ).fetchone()
             if row:
-                return self._identity(row), True
+                return self.identity_from_row(row), True
             existing = connection.execute(
                 "SELECT * FROM investigations WHERE incident_id=%s AND request_id=%s",
                 (incident_id, request_id),
             ).fetchone()
             if existing is None or existing["agent"] != agent:
                 raise IdempotencyConflict("Investigation request conflicts with stored data")
-            return self._identity(existing), False
+            return self.identity_from_row(existing), False
 
-    def reserve_model_request(
-        self,
-        *,
-        investigation_id: str,
-        call_id: str,
-        request_limit: int,
-    ) -> dict:
-        if request_limit < 1:
-            raise ValueError("Request limit must be positive")
-        with self.store.transaction() as connection:
-            investigation = connection.execute(
-                "SELECT * FROM investigations WHERE investigation_id=%s FOR UPDATE",
-                (investigation_id,),
-            ).fetchone()
-            if investigation is None:
-                raise KeyError(investigation_id)
-            prior = connection.execute(
-                "SELECT request_number FROM investigation_model_requests WHERE investigation_id=%s AND call_id=%s",
-                (investigation_id, call_id),
-            ).fetchone()
-            if prior:
-                count = investigation["model_requests"]
-                return {
-                    "request_number": prior["request_number"],
-                    "remaining": max(0, request_limit - count),
-                    "new_request": False,
-                }
+    @staticmethod
+    def _reserve_model_request_on(connection, *, investigation_id: str, call_id: str, request_limit: int) -> dict:
+        investigation = connection.execute(
+            "SELECT * FROM investigations WHERE investigation_id=%s FOR UPDATE",
+            (investigation_id,),
+        ).fetchone()
+        if investigation is None:
+            raise KeyError(investigation_id)
+        expected_limit = request_limit_for(investigation["agent"])
+        if request_limit != expected_limit:
+            raise ValueError("Request limit does not match the agent policy")
+        prior = connection.execute(
+            "SELECT request_number FROM investigation_model_requests WHERE investigation_id=%s AND call_id=%s",
+            (investigation_id, call_id),
+        ).fetchone()
+        if prior:
             count = investigation["model_requests"]
-            if count >= request_limit:
-                raise RequestLimitExceeded("The investigation request allowance is exhausted")
-            request_number = count + 1
-            connection.execute(
-                "INSERT INTO investigation_model_requests (investigation_id, call_id, request_number) VALUES (%s, %s, %s)",
-                (investigation_id, call_id, request_number),
-            )
-            connection.execute(
-                "UPDATE investigations SET model_requests=%s WHERE investigation_id=%s",
-                (request_number, investigation_id),
-            )
             return {
-                "request_number": request_number,
-                "remaining": request_limit - request_number,
-                "new_request": True,
+                "request_number": prior["request_number"],
+                "remaining": max(0, request_limit - count),
+                "new_request": False,
             }
+        count = investigation["model_requests"]
+        if count >= request_limit:
+            raise RequestLimitExceeded("The investigation request allowance is exhausted")
+        request_number = count + 1
+        connection.execute(
+            "INSERT INTO investigation_model_requests (investigation_id, call_id, request_number) VALUES (%s, %s, %s)",
+            (investigation_id, call_id, request_number),
+        )
+        connection.execute(
+            "UPDATE investigations SET model_requests=%s WHERE investigation_id=%s",
+            (request_number, investigation_id),
+        )
+        return {
+            "request_number": request_number,
+            "remaining": request_limit - request_number,
+            "new_request": True,
+        }
 
     def create_resolution_again(
         self,
@@ -106,47 +104,77 @@ class InvestigationStore:
         request_id: str,
         prior_assessment_id: str,
         reviewer_feedback: str | None = None,
+        source_plan_id: str | None = None,
+        source_plan_version: int | None = None,
     ) -> tuple[InvestigationIdentity, bool]:
         """Create a new five-request investigation after reviewer feedback."""
         if not request_id or not prior_assessment_id:
             raise ValueError("A new request ID and prior assessment ID are required")
-        candidate_id = uuid4().hex
         with self.store.transaction() as connection:
-            prior_request = connection.execute(
-                "SELECT * FROM investigations WHERE incident_id=%s AND request_id=%s FOR UPDATE",
-                (incident_id, request_id),
-            ).fetchone()
-            if prior_request:
-                if (
-                    prior_request["agent"] != "resolve"
-                    or prior_request["prior_assessment_id"] != prior_assessment_id
-                    or prior_request["reviewer_feedback"] != reviewer_feedback
-                ):
-                    raise IdempotencyConflict("Resolution request ID already identifies different data")
-                return self._identity(prior_request), False
-            previous = connection.execute(
-                """
-                SELECT assessments.assessment_id
-                FROM assessments
-                JOIN investigations USING (investigation_id)
-                WHERE assessments.incident_id=%s
-                  AND assessments.assessment_id=%s
-                  AND investigations.agent='resolve'
-                """,
-                (incident_id, prior_assessment_id),
-            ).fetchone()
-            if previous is None:
-                raise KeyError(prior_assessment_id)
-            created = connection.execute(
-                """
-                INSERT INTO investigations
-                    (investigation_id, incident_id, agent, request_id, reviewer_feedback, prior_assessment_id)
-                VALUES (%s, %s, 'resolve', %s, %s, %s)
-                RETURNING *
-                """,
-                (candidate_id, incident_id, request_id, reviewer_feedback, prior_assessment_id),
-            ).fetchone()
-            return self._identity(created), True
+            return self.create_resolution_again_on(
+                connection,
+                incident_id=incident_id,
+                request_id=request_id,
+                prior_assessment_id=prior_assessment_id,
+                reviewer_feedback=reviewer_feedback,
+                source_plan_id=source_plan_id,
+                source_plan_version=source_plan_version,
+            )
+
+    @classmethod
+    def create_resolution_again_on(
+        cls,
+        connection,
+        *,
+        incident_id: str,
+        request_id: str,
+        prior_assessment_id: str,
+        reviewer_feedback: str | None = None,
+        source_plan_id: str | None = None,
+        source_plan_version: int | None = None,
+    ) -> tuple[InvestigationIdentity, bool]:
+        """Create or reuse a resolution investigation inside a caller transaction."""
+        if not request_id or not prior_assessment_id:
+            raise ValueError("A new request ID and prior assessment ID are required")
+        prior_request = connection.execute(
+            "SELECT * FROM investigations WHERE incident_id=%s AND request_id=%s FOR UPDATE",
+            (incident_id, request_id),
+        ).fetchone()
+        if prior_request:
+            if (
+                prior_request["agent"] != "resolve"
+                or prior_request["prior_assessment_id"] != prior_assessment_id
+                or prior_request["reviewer_feedback"] != reviewer_feedback
+                or prior_request["source_plan_id"] != source_plan_id
+                or prior_request["source_plan_version"] != source_plan_version
+            ):
+                raise IdempotencyConflict("Resolution request ID already identifies different data")
+            return cls.identity_from_row(prior_request), False
+        previous = connection.execute(
+            """
+            SELECT assessments.assessment_id
+            FROM assessments
+            JOIN investigations USING (investigation_id)
+            WHERE assessments.incident_id=%s
+              AND assessments.assessment_id=%s
+              AND investigations.agent='resolve'
+            """,
+            (incident_id, prior_assessment_id),
+        ).fetchone()
+        if previous is None:
+            raise KeyError(prior_assessment_id)
+        created = connection.execute(
+            """
+            INSERT INTO investigations
+                (investigation_id, incident_id, agent, request_id, reviewer_feedback, prior_assessment_id,
+                 source_plan_id, source_plan_version)
+            VALUES (%s, %s, 'resolve', %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (uuid4().hex, incident_id, request_id, reviewer_feedback, prior_assessment_id,
+             source_plan_id, source_plan_version),
+        ).fetchone()
+        return cls.identity_from_row(created), True
 
     def register_evidence(self, investigation_id: str, evidence: EvidenceItem) -> bool:
         document = evidence.model_dump(mode="json")
@@ -177,15 +205,17 @@ class InvestigationStore:
         read_id: str,
         read_limit: int,
     ) -> dict:
-        if read_limit < 1:
-            raise ValueError("Evidence read limit must be positive")
         with self.store.transaction() as connection:
             investigation = connection.execute(
-                "SELECT evidence_reads FROM investigations WHERE investigation_id=%s FOR UPDATE",
+                "SELECT agent, evidence_reads FROM investigations WHERE investigation_id=%s FOR UPDATE",
                 (investigation_id,),
             ).fetchone()
             if investigation is None:
                 raise KeyError(investigation_id)
+            if not read_id:
+                raise ValueError("Evidence read ID is required")
+            if read_limit != evidence_read_limit_for(investigation["agent"]):
+                raise ValueError("Evidence read limit does not match the agent policy")
             prior = connection.execute(
                 "SELECT read_number FROM investigation_evidence_reads WHERE investigation_id=%s AND read_id=%s",
                 (investigation_id, read_id),
@@ -253,6 +283,8 @@ class InvestigationStore:
         call_id: str | None = None,
         status: str = "completed",
     ) -> bool:
+        if not assessment_id:
+            raise ValueError("Assessment ID is required")
         with self.store.transaction() as connection:
             investigation = connection.execute(
                 "SELECT incident_id FROM investigations WHERE investigation_id=%s FOR UPDATE",
@@ -300,7 +332,7 @@ class InvestigationStore:
         question: str,
     ) -> bool:
         """Commit triage before queueing its independent resolution request."""
-        if not question.strip() or not request_id:
+        if not question.strip() or not request_id.strip():
             raise ValueError("A neutral question and request ID are required")
         with self.store.transaction() as connection:
             investigation = connection.execute(
@@ -312,7 +344,7 @@ class InvestigationStore:
             if call_id is not None:
                 self._link_call(connection, call_id, incident_id, investigation_id)
             prior = connection.execute(
-                "SELECT document FROM assessments WHERE assessment_id=%s FOR UPDATE",
+                "SELECT incident_id, investigation_id, call_id, document FROM assessments WHERE assessment_id=%s FOR UPDATE",
                 (assessment_id,),
             ).fetchone()
             if prior is None:
@@ -324,7 +356,12 @@ class InvestigationStore:
                     """,
                     (assessment_id, incident_id, investigation_id, call_id, Jsonb(assessment)),
                 )
-            elif prior["document"] != assessment:
+            elif (prior["incident_id"], prior["investigation_id"], prior["call_id"], prior["document"]) != (
+                incident_id,
+                investigation_id,
+                call_id,
+                assessment,
+            ):
                 raise IdempotencyConflict("Assessment ID already identifies different data")
             connection.execute(
                 "UPDATE investigations SET status='completed' WHERE investigation_id=%s",
@@ -370,7 +407,7 @@ class InvestigationStore:
             self._link_call(connection, call_id, investigation["incident_id"], investigation_id)
 
     @staticmethod
-    def _identity(row) -> InvestigationIdentity:
+    def identity_from_row(row) -> InvestigationIdentity:
         return InvestigationIdentity(
             incident_id=row["incident_id"],
             investigation_id=row["investigation_id"],
@@ -380,6 +417,8 @@ class InvestigationStore:
 
     @staticmethod
     def _link_call(connection, call_id: str, incident_id: str, investigation_id: str) -> None:
+        if not call_id:
+            raise ValueError("Call ID is required")
         row = connection.execute(
             """
             UPDATE model_calls
