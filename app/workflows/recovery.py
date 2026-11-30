@@ -143,6 +143,8 @@ class RecoveryExecutor:
     def verify(self, plan_id, version):
         plan = RecoveryPlan.model_validate(self.worker.get_plan(plan_id, version)['plan'])
         selected = [operation for operation in plan.operations if operation.kind == 'rerun_task']
+        if not selected:
+            return self._needs_review(plan, 'No exact task rerun is present to verify.')
         try:
             snapshots = [self.adapter.snapshot(operation.target) for operation in selected]
             run = self.adapter.run_state(plan.target)

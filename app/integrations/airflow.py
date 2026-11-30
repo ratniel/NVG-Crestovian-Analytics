@@ -339,17 +339,21 @@ class AirflowAdapter:
 
     def prepare_plan(self, request, incident_id, assessment=None, attempt_history=None):
         request = ResolveRequest.model_validate(request)
-        target = request.target
+        target = request.target or self.resolve_target(request)
         reason = getattr(assessment, 'reasoning', None) or 'The incident requires a live recovery check.'
-        plan = RecoveryPlan(plan_id=str(uuid4()), incident_id=incident_id, target=target or self.resolve_target(request), pipeline_type=request.pipeline_type, reasoning=reason, triage=request.triage, attempt_history=attempt_history or request.attempt_history)
+        plan = RecoveryPlan(plan_id=str(uuid4()), incident_id=incident_id, target=target, pipeline_type=request.pipeline_type, reasoning=reason, attempt_history=attempt_history or request.attempt_history)
         plan.evidence_refs = list(getattr(assessment, 'evidence_refs', []) or [])
         plan.missing_evidence = list(getattr(assessment, 'missing_evidence', []) or [])
+        if assessment is not None and assessment.action in {'skip', 'escalate'}:
+            plan.action = assessment.action
+            plan.proposed_action = assessment.action
+            plan.status = 'assessed'
+            return plan
         policy = get_policy(request.pipeline_type)
         if policy is None:
             plan.missing_evidence = ['Unknown pipeline type']
             return plan
         try:
-            target = self.resolve_target(request)
             if target.map_index != -1:
                 raise AirflowEvidenceError('Mapped tasks require manual handling')
             if target.dag_id != 'web_analytics' or target.task_id != 'aggregate_metrics':
