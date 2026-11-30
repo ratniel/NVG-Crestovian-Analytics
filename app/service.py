@@ -95,6 +95,12 @@ def service_app(title, *, worker=None, adapter=None, runner=None):
     return app
 
 
-def incident_view(worker, incident):
+def incident_view(worker, incident, *, include_approvals=False):
     incident_id = incident['incident_id']
-    return {**incident, 'model_calls': worker.model_calls(incident_id), 'agent_usage': {name: worker.agent_usage(incident_id, name) for name in ('triage', 'resolve')}, 'phoenix_url': 'http://localhost:6006/'}
+    result = {**incident, 'model_calls': worker.model_calls(incident_id), 'agent_usage': {name: worker.agent_usage(incident_id, name) for name in ('triage', 'resolve')}, 'phoenix_url': 'http://localhost:6006/'}
+    if include_approvals:
+        result['plans'] = [
+            {**plan, 'approval': worker.get_plan(plan['plan_id'], plan['version'])['approval']}
+            for plan in result['plans']
+        ]
+    return result

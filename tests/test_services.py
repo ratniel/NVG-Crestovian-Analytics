@@ -154,7 +154,7 @@ def test_callback_worker_uses_http_background_handoff_with_live_history(worker, 
     from app.agent_runtime import AgentRunner, ModelSettings
     from app.airflow_worker import AirflowWorker
     from app.resolve_service import create_app as create_resolver
-    from app.worker_main import HTTPInvestigator
+    from app.worker_main import HTTPInvestigator, HTTPResolver
     from tests.test_agents import completion
     from tests.test_airflow import target, web_backend
     backend, writes = web_backend()
@@ -171,26 +171,23 @@ def test_callback_worker_uses_http_background_handoff_with_live_history(worker, 
             return completion(body, [('read_evidence', {'kind': 'configuration'})])
         return completion(body, [('record_assessment', {'action': 'retry', 'reasoning': 'The setting repair matches the current schema.', 'confidence': 'high', 'evidence_refs': [results[-1]['reference']], 'missing_evidence': []})])
     resolver_runner = AgentRunner(worker, backend, transport=httpx.MockTransport(resolve_provider), settings=ModelSettings(api_key='sample-key'))
-    with TestClient(create_resolver(worker=worker, adapter=backend, runner=resolver_runner)) as resolver:
+    with TestClient(create_resolver(worker=worker, adapter=backend, runner=resolver_runner), client=('127.0.0.1', 1234)) as resolver:
         def resolve_http(request):
-            response = resolver.post('/resolve', json=json.loads(request.content))
+            response = resolver.post(request.url.path, json=json.loads(request.content))
             return httpx.Response(response.status_code, json=response.json())
         seen = []
         def triage_provider(request):
             body = json.loads(request.content)
             seen.append(body)
-            assert 'ask_resolution_question' in [tool['function']['name'] for tool in body['tools']]
+            assert 'record_assessment' in [tool['function']['name'] for tool in body['tools']]
             results = [json.loads(message['content']) for message in body['messages'] if message['role'] == 'tool']
             if not results:
                 return completion(body, [('read_evidence', {'kind': 'history'})])
             history = results[0]
             assert history['source'] == 'airflow:dag_run_history'
             assert [run['run_id'] for run in history['data']] == ['recent-success']
-            if len(results) == 1:
-                return completion(body, [('ask_resolution_question', {'kind': 'schema', 'question': 'Does the configured user column match public.web_events?'})])
-            assert results[-1]['data']['status'] == 'pending_approval'
-            return completion(body, [('record_assessment', {'action': 'retry', 'reasoning': 'A schema setting repair has a stored plan.', 'confidence': 'high', 'evidence_refs': [result['reference'] for result in results], 'missing_evidence': []})])
-        runner = AgentRunner(worker, backend, transport=httpx.MockTransport(triage_provider), resolver_transport=httpx.MockTransport(resolve_http), settings=ModelSettings(api_key='sample-key', resolver_url='http://127.0.0.1:8001'))
+            return completion(body, [('record_assessment', {'action': 'retry', 'reasoning': 'A schema setting repair has a stored plan.', 'confidence': 'high', 'evidence_refs': [result['reference'] for result in results], 'missing_evidence': [], 'investigation_question': 'Does the configured user column match public.web_events?'})])
+        runner = AgentRunner(worker, backend, transport=httpx.MockTransport(triage_provider), settings=ModelSettings(api_key='sample-key'))
         with TestClient(create_app(worker=worker, adapter=backend, runner=runner), client=('127.0.0.1', 1234)) as public:
             failure = event(target=target(), pipeline_id='pl_web_analytics', timestamp=datetime(2026, 11, 30, 1, tzinfo=timezone.utc), error_message='UndefinedColumn: user_uuid')
             captured = public.post('/events', json=failure.model_dump(mode='json'))
@@ -201,18 +198,27 @@ def test_callback_worker_uses_http_background_handoff_with_live_history(worker, 
                 response = public.post(request.url.path)
                 return httpx.Response(response.status_code, json=response.json())
             investigator = HTTPInvestigator(transport=httpx.MockTransport(investigate_http))
-            result = AirflowWorker(worker, backend, investigator=investigator, lease_seconds=180).run_once('single-worker')
+            resolver_client = HTTPResolver(transport=httpx.MockTransport(resolve_http))
+            processor = AirflowWorker(worker, backend, investigator=investigator, resolver=resolver_client, lease_seconds=180)
+            result = processor.run_once('single-worker')
             assert result['incident_id'] == incident_id
             incident = public.get('/incidents/' + incident_id).json()
             assert incident['triage']['action'] == 'retry', incident['triage']
+            assert incident['status'] == 'resolving'
+            assert incident['plans'] == []
+            resolved = processor.run_once('single-worker')
+            assert resolved.incident_id == incident_id
+            incident = public.get('/incidents/' + incident_id).json()
             assert incident['status'] == 'pending_approval'
             assert len(incident['plans']) == 1
-            assert len(seen) == 3
+            assert len(seen) == 2
             assert worker.claim_job('other') is None
             assert all(write['dry_run'] for write in writes)
+            investigator.close()
+            resolver_client.close()
 
 
-def test_unavailable_provider_preserves_manual_proposals_without_an_execution_job(worker):
+def test_stopped_resolution_does_not_create_a_diagnostic_plan(worker):
     import httpx
     from app.agent_runtime import AgentRunner, ModelSettings
     from app.resolve_service import create_app as create_resolver
@@ -225,10 +231,9 @@ def test_unavailable_provider_preserves_manual_proposals_without_an_execution_jo
         assert response.status_code == 200
         decision = response.json()
         assert decision['status'] == 'needs_review'
-        stored = worker.get_plan(decision['plan_id'])
-        assert len(stored['plan']['operations']) == 3
-        assert stored['plan']['executable'] is False
-        assert stored['plan']['missing_evidence']
+        assert decision['plan_id'] is None
+        incident = worker.get_incident(decision['incident_id'])
+        assert incident['plans'] == []
         assert worker.claim_job('executor') is None
         calls = worker.model_calls(decision['incident_id'])
         assert len(calls) == 1
@@ -236,9 +241,8 @@ def test_unavailable_provider_preserves_manual_proposals_without_an_execution_jo
         assert all(write['dry_run'] for write in writes)
 
         with TestClient(create_app(worker=worker, adapter=backend)) as public:
-            saved = public.post('/plans/' + decision['plan_id'] + '/save', json={'version': 1})
-            assert saved.json()['status'] == 'needs_review'
+            assert public.get('/incidents/' + decision['incident_id']).json()['plans'] == []
             incident = public.get('/incidents/' + decision['incident_id']).json()
-            assert any(item['kind'] == 'saved' for item in incident['activity'])
+            assert not any(item['kind'] == 'saved' for item in incident['activity'])
             assert public.post('/plans/' + decision['plan_id'] + '/approve', json={'version': 1, 'reviewer_name': 'Alex'}).status_code == 409
             assert worker.claim_job('executor') is None

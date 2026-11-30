@@ -1,0 +1,192 @@
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from app.agents.runtime import AgentAssessment
+from app.domain.models import ActionTarget, RecoveryPlan
+from app.resolve_service import create_app
+
+
+TARGET = {
+    "airflow_instance": "local",
+    "dag_id": "crm_sync",
+    "run_id": "run-1",
+    "task_id": "extract",
+    "map_index": -1,
+    "observed_try_number": 2,
+}
+
+
+class ResolverWorker:
+    def __init__(self):
+        self.store = SimpleNamespace(initialize=lambda: None)
+        self.incidents = {}
+        self.plans = {}
+        self.updates = []
+        self.prior_assessment = None
+
+    def open_incident(self, target):
+        self.incidents["incident-1"] = {
+            "incident_id": "incident-1",
+            "target": target.model_dump(mode="json"),
+            "events": [],
+            "activity": [],
+        }
+        return self.incidents["incident-1"]
+
+    def get_incident(self, incident_id):
+        return self.incidents[incident_id]
+
+    def create_plan(self, plan):
+        document = plan.model_dump(mode="json")
+        self.plans[(plan.plan_id, plan.version)] = document
+        return document
+
+    def get_plan(self, plan_id, version=None):
+        if version is None:
+            version = max((stored_version for stored_id, stored_version in self.plans if stored_id == plan_id), default=None)
+        plan = self.plans[(plan_id, version)]
+        return {"plan": plan, "approval": None}
+
+    def record_activity(self, incident_id, document):
+        self.incidents[incident_id]["activity"].append(document)
+
+    def update_incident(self, incident_id, status, **details):
+        self.updates.append((incident_id, status, details))
+        self.incidents[incident_id].update(status=status, **details)
+
+    def model_calls(self, incident_id, agent=None):
+        return []
+
+
+class ResolverAdapter:
+    def resolve_target(self, request):
+        return request.target
+
+    def prepare_plan(self, request, incident_id, assessment, attempt_history=None):
+        return RecoveryPlan(
+            plan_id="temporary-plan",
+            incident_id=incident_id,
+            target=request.target,
+            action="skip",
+            proposed_action="skip",
+            status="assessed",
+            executable=False,
+            reasoning=assessment.reasoning,
+        )
+
+
+class ResolverRunner:
+    def __init__(self, worker):
+        self.worker = worker
+        self.investigations = SimpleNamespace(assessment=lambda assessment_id: worker.prior_assessment)
+        self.request = None
+        self.request_id = None
+        self.context = None
+
+    async def assess_resolution(self, request, incident_id, request_id=None, **context):
+        self.request = request
+        self.request_id = request_id
+        self.context = context
+        return AgentAssessment(
+            action="skip",
+            reasoning="The export window has passed.",
+            confidence="high",
+            evidence_refs=["catalog:crm_sync"],
+            missing_evidence=[],
+            incident_id=incident_id,
+            investigation_id="investigation-1",
+            assessment_id="assessment-1",
+            call_id="call-1",
+            investigation_status="completed",
+            target=TARGET,
+        )
+
+
+def test_private_resolver_stores_model_skip_without_a_recovery_operation():
+    worker = ResolverWorker()
+    runner = ResolverRunner(worker)
+    app = create_app(worker=worker, adapter=ResolverAdapter(), runner=runner)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/resolve",
+            json={
+                "dag_id": "crm_sync",
+                "task_id": "extract",
+                "target": TARGET,
+                "pipeline_id": "pl_crm_sync",
+                "pipeline_type": "batch_etl",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    decision = response.json()
+    assert decision["action"] == "skip"
+    assert decision["status"] == "skipped"
+    assert decision["proposed_action"] == "skip"
+    assert decision["plan_id"] == "plan-investigation-1"
+    assert decision["assessment_id"] == "assessment-1"
+    assert runner.request.triage is None
+    assert runner.request_id == "resolve:incident-1"
+    stored = worker.get_plan("plan-investigation-1", 1)["plan"]
+    assert stored["operations"] == []
+    assert worker.updates[-1][1] == "skipped"
+
+
+def test_internal_resolve_again_uses_only_the_stored_feedback_and_prior_assessment():
+    from datetime import datetime, timezone
+    from app.domain.models import PipelineEvent
+
+    worker = ResolverWorker()
+    incident = worker.open_incident(ActionTarget.model_validate(TARGET))
+    incident["events"] = [PipelineEvent(
+        event_id="event-1",
+        pipeline_id="pl_crm_sync",
+        pipeline_type="batch_etl",
+        timestamp=datetime(2026, 12, 1, 1, tzinfo=timezone.utc),
+        status="failed",
+        target=TARGET,
+    ).model_dump(mode="json")]
+    incident["activity"].append({
+        "kind": "resolution_plan_assessment",
+        "plan_id": "plan-review",
+        "version": 3,
+        "assessment_id": "assessment-prior",
+    })
+    source_plan = RecoveryPlan(
+        plan_id="plan-review",
+        incident_id="incident-1",
+        version=3,
+        target=ActionTarget.model_validate(TARGET),
+        status="rejected",
+        reasoning="The reviewer requested another investigation.",
+    )
+    worker.plans[(source_plan.plan_id, source_plan.version)] = source_plan.model_dump(mode="json")
+    worker.prior_assessment = {
+        "incident_id": "incident-1",
+        "agent": "resolve",
+        "document": {"assessment_id": "assessment-prior", "reasoning": "The source column changed."},
+    }
+    runner = ResolverRunner(worker)
+    app = create_app(worker=worker, adapter=ResolverAdapter(), runner=runner)
+
+    with TestClient(app, client=("127.0.0.1", 4321)) as client:
+        response = client.post(
+            "/internal/incidents/incident-1/resolve",
+            json={
+                "request_id": "resolve-request-new",
+                "prior_assessment_id": "assessment-prior",
+                "reviewer_feedback": "Refresh the task state.",
+                "plan_id": "plan-review",
+                "plan_version": 3,
+                "investigation_id": "investigation-1",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["plan_version"] == 4
+    assert runner.request.triage is None
+    assert runner.request_id == "resolve-request-new"
+    assert runner.context["reviewer_feedback"] == "Refresh the task state."
+    assert runner.context["previous_resolution"]["assessment_id"] == "assessment-prior"

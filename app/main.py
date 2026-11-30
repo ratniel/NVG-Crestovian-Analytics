@@ -9,10 +9,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.api.plan_review import router as plan_review_router
 from app.workflows.events import AirflowWorker
 from app.config import Settings
 from app.domain.models import PipelineEvent, ResolveDecision, ResolveRequest, TriageDecision
 from app.service import incident_view, local_client, request_context, resolver_url, service_app
+from app.workflows.triage import run_triage
 
 
 class PlanVersion(BaseModel):
@@ -30,6 +32,7 @@ def create_app(*, worker=None, adapter=None, runner=None, resolver_transport=Non
     runner = app.state.runner
     static = Path(__file__).parent / 'static'
     app.mount('/static', StaticFiles(directory=static), name='static')
+    app.include_router(plan_review_router)
 
     @app.get('/', include_in_schema=False)
     def dashboard():
@@ -37,9 +40,9 @@ def create_app(*, worker=None, adapter=None, runner=None, resolver_transport=Non
 
     @app.post('/triage', response_model=TriageDecision)
     async def triage(event: PipelineEvent):
-        incident = await asyncio.to_thread(worker.intake_event, event, enqueue=False)
-        decision = await runner.triage(event, incident['incident_id'], background=False)
-        await asyncio.to_thread(worker.update_incident, incident['incident_id'], 'assessed', triage=decision.model_dump(mode='json'))
+        decision = await run_triage(event, worker, runner)
+        status = 'needs_review' if decision.action == 'escalate' else 'assessed'
+        await asyncio.to_thread(worker.update_incident, decision.incident_id, status, triage=decision.model_dump(mode='json'))
         return decision
 
     @app.post('/resolve', response_model=ResolveDecision)
@@ -69,11 +72,13 @@ def create_app(*, worker=None, adapter=None, runner=None, resolver_transport=Non
             raise HTTPException(403, 'This route requires a local service connection')
         incident = await asyncio.to_thread(worker.get_incident, incident_id)
         event = AirflowWorker(worker, app.state.adapter).incident_event(incident)
-        decision = await runner.triage(event, incident_id, background=True)
+        decision = await run_triage(event, worker, runner, queue_resolution=True)
         current = await asyncio.to_thread(worker.get_incident, incident_id)
         status = 'assessed'
         if decision.action == 'escalate':
             status = 'needs_review'
+        if decision.investigation_question and decision.investigation_status == 'completed':
+            status = 'resolving'
         if current['plans']:
             status = current['plans'][-1]['status']
         await asyncio.to_thread(worker.update_incident, incident_id, status, triage=decision.model_dump(mode='json'))
@@ -92,7 +97,7 @@ def create_app(*, worker=None, adapter=None, runner=None, resolver_transport=Non
 
     @app.get('/incidents/{incident_id}')
     def incident(incident_id: str):
-        return incident_view(worker, worker.get_incident(incident_id))
+        return incident_view(worker, worker.get_incident(incident_id), include_approvals=True)
 
     @app.get('/budget')
     def budget():

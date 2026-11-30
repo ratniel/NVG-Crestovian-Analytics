@@ -8,10 +8,11 @@ from app.workflows.recovery import RecoveryExecutor
 
 
 class AirflowWorker:
-    def __init__(self, worker, adapter, investigator=None, lease_seconds=180):
+    def __init__(self, worker, adapter, investigator=None, lease_seconds=180, resolver=None):
         self.worker = worker
         self.adapter = adapter
         self.investigator = investigator
+        self.resolver = resolver
         self.lease_seconds = lease_seconds
         self.executor = RecoveryExecutor(worker, adapter)
 
@@ -86,6 +87,12 @@ class AirflowWorker:
             document = job['document']
             if kind == 'execute':
                 result = self.executor.execute(document['plan_id'], document['version'])
+            elif kind == 'resolve':
+                if self.resolver is None:
+                    raise AirflowEvidenceError('No resolution service is configured')
+                result = self.resolver(job)
+                result_document = result.model_dump(mode='json') if hasattr(result, 'model_dump') else result
+                self.worker.record_activity(job['incident_id'], {'kind': 'resolution_result', 'result': result_document})
             elif kind == 'verify':
                 result = self.executor.verify(document['plan_id'], document['version'])
                 deferred = result['status'] == 'verifying'

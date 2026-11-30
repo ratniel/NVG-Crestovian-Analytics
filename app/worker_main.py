@@ -1,28 +1,23 @@
 """Run one queue worker. Investigation stays in the HTTP agent service."""
 import logging
-import os
 import time
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 
 from app.integrations.airflow import AirflowAdapter, AirflowEvidenceError
+from app.integrations.service_clients import resolver_url, triage_url
 from app.workflows.events import AirflowWorker
 from app.config import Settings
 from app.observability.tracing import configure_tracing
-from app.domain.models import TriageDecision
+from app.domain.models import ResolveDecision, TriageDecision
 from app.storage.database import Store
 from app.storage.worker import Worker
 
 
 class HTTPInvestigator:
     def __init__(self, *, transport=None, base_url=None):
-        base_url = base_url or os.getenv('TRIAGE_SERVICE_URL', 'http://127.0.0.1:8000')
-        parsed = urlsplit(base_url)
-        if parsed.scheme != 'http' or parsed.hostname not in {'localhost', '127.0.0.1', '::1', 'triage'} or parsed.port != 8000 or parsed.path not in {'', '/'} or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError('The triage service must use the local private endpoint')
-        self.client = httpx.Client(base_url=base_url.rstrip('/'), transport=transport, timeout=135, follow_redirects=False)
+        self.client = httpx.Client(base_url=triage_url(base_url), transport=transport, timeout=135, follow_redirects=False)
 
     def __call__(self, event, incident):
         try:
@@ -41,6 +36,30 @@ class HTTPInvestigator:
         self.client.close()
 
 
+class HTTPResolver:
+    def __init__(self, *, transport=None, base_url=None):
+        self.client = httpx.Client(base_url=resolver_url(base_url), transport=transport, timeout=135, follow_redirects=False)
+
+    def __call__(self, job):
+        try:
+            response = self.client.post(
+                '/internal/incidents/' + job['incident_id'] + '/resolve',
+                json=job['document'],
+            )
+            response.raise_for_status()
+            if len(response.content) > 16000:
+                raise ValueError('Excessive resolution response')
+            decision = ResolveDecision.model_validate(response.json())
+            if decision.incident_id != job['incident_id']:
+                raise ValueError('The resolution response identifies another incident')
+            return decision
+        except (httpx.HTTPError, ValueError):
+            raise AirflowEvidenceError('The resolution service is unavailable or returned an invalid response') from None
+
+    def close(self):
+        self.client.close()
+
+
 def main():
     settings = Settings.from_env()
     configure_tracing()
@@ -49,7 +68,8 @@ def main():
     worker = Worker(store, settings.daily_budget)
     adapter = AirflowAdapter()
     investigator = HTTPInvestigator()
-    processor = AirflowWorker(worker, adapter, investigator=investigator, lease_seconds=180)
+    resolver = HTTPResolver()
+    processor = AirflowWorker(worker, adapter, investigator=investigator, resolver=resolver, lease_seconds=180)
     worker_id = 'worker-' + uuid4().hex
     try:
         while True:
@@ -62,6 +82,7 @@ def main():
                 time.sleep(1)
     finally:
         investigator.close()
+        resolver.close()
         adapter.client.close()
 
 
