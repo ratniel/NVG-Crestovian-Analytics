@@ -2,8 +2,9 @@
 from dataclasses import dataclass
 from typing import Literal
 
+from app.agents.context import EvidenceItem
 from app.agents.runtime import AgentAssessment
-from app.domain.models import PlanOperation, RecoveryPlan, ResolveRequest
+from app.domain.models import ActionTarget, PlanOperation, RecoveryPlan, ResolveRequest
 from app.domain.policy import get_policy
 
 
@@ -16,23 +17,49 @@ class ResolutionResult:
     assessment_id: str | None = None
 
 
-def independent_resolution_request(request):
-    """Remove the prior triage conclusion before resolution model use."""
+@dataclass(frozen=True)
+class IndependentResolutionInput:
+    request: ResolveRequest
+    gathered_facts: tuple[EvidenceItem, ...]
+
+
+def independent_resolution_request(request, runner=None):
+    """Keep only stored, cited triage facts when preparing resolution input."""
     request = ResolveRequest.model_validate(request)
-    return request.model_copy(update={'triage': None})
+    gathered_facts = ()
+    if request.triage and request.incident_id:
+        if runner is None:
+            raise ValueError('The stored triage evidence reader is required')
+        cited = set(request.triage.evidence_refs)
+        facts = []
+        for item in runner.triage_facts(request, request.incident_id):
+            fact = EvidenceItem.model_validate(item)
+            if fact.reference in cited:
+                facts.append(fact)
+        gathered_facts = tuple(facts)
+    return IndependentResolutionInput(
+        request=request.model_copy(update={'triage': None}),
+        gathered_facts=gathered_facts,
+    )
 
 
 def assemble_recovery_plan(request, incident_id, assessment, adapter, attempt_history=None):
     """Validate model intent against current evidence before approval."""
     request = ResolveRequest.model_validate(request)
     assessment = AgentAssessment.model_validate(assessment)
+    if assessment.incident_id and assessment.incident_id != incident_id:
+        raise ValueError('The resolution assessment belongs to another incident')
     if getattr(assessment, 'investigation_status', 'completed') == 'stopped':
         return _result(assessment, None, None, None)
 
-    plan = adapter.prepare_plan(request, incident_id, assessment, attempt_history)
+    plan = RecoveryPlan.model_validate(
+        adapter.prepare_plan(request, incident_id, assessment, attempt_history)
+    )
     target_mismatch = (plan.target.dag_id, plan.target.task_id) != (request.dag_id, request.task_id)
-    exact_target_mismatch = request.target is not None and plan.target != request.target
-    if plan.incident_id != incident_id or target_mismatch or exact_target_mismatch:
+    assessed_target = ActionTarget.model_validate(assessment.target) if assessment.target else None
+    request_target_mismatch = request.target is not None and plan.target != request.target
+    assessment_target_mismatch = assessed_target is not None and plan.target != assessed_target
+    if plan.incident_id != incident_id or target_mismatch or request_target_mismatch or assessment_target_mismatch:
         raise ValueError('The recovery plan does not match the selected incident target')
 
     plan = plan.model_copy(deep=True)
@@ -60,7 +87,7 @@ def assemble_recovery_plan(request, incident_id, assessment, adapter, attempt_hi
 
 def _validate_retry_plan(assessment, plan):
     policy = get_policy(plan.pipeline_type)
-    error = policy.plan_error(plan) if policy is not None and plan.executable else None
+    error = 'Unknown pipeline type policy.' if policy is None else policy.plan_error(plan) if plan.executable else None
     if plan.executable and error is None:
         plan.action = 'retry'
         plan.status = 'pending_approval'
@@ -76,55 +103,17 @@ def _validate_retry_plan(assessment, plan):
 
 
 def store_resolution_result(worker, result):
-    """Store a plan and its exact assessment link in incident activity."""
+    """Store a plan and its assessment link in one foundation transaction."""
     if result.plan is None:
-        return False
-    if not result.assessment_id:
+        return None
+    assessment = result.model_assessment
+    if not result.assessment_id or result.assessment_id != assessment.assessment_id:
         raise ValueError('The stored resolution assessment ID is required')
-
-    worker.create_plan(result.plan)
-    stored = worker.get_plan(result.plan.plan_id, result.plan.version)
-    plan = RecoveryPlan.model_validate(stored['plan'])
-    if plan.incident_id != result.plan.incident_id:
-        raise ValueError('The stored plan belongs to another incident')
-
-    try:
-        prior_assessment_id = assessment_id_for_plan(worker, plan.plan_id, plan.version)
-    except KeyError:
-        prior_assessment_id = None
-    if prior_assessment_id:
-        if prior_assessment_id != result.assessment_id:
-            raise ValueError('The stored plan version links to another assessment')
-        return False
-
-    worker.record_activity(
-        plan.incident_id,
-        {
-            'kind': 'resolution_plan_assessment',
-            'plan_id': plan.plan_id,
-            'version': plan.version,
-            'assessment_id': result.assessment_id,
-        },
-    )
-    return True
-
-
-def assessment_id_for_plan(worker, plan_id, version):
-    """Return the stored assessment ID linked to one exact plan version."""
-    plan = RecoveryPlan.model_validate(worker.get_plan(plan_id, version)['plan'])
-    incident = worker.get_incident(plan.incident_id)
-    matches = [
-        entry['assessment_id']
-        for entry in incident.get('activity', [])
-        if (entry.get('kind'), entry.get('plan_id'), entry.get('version'))
-        == ('resolution_plan_assessment', plan_id, version)
-        and isinstance(entry.get('assessment_id'), str)
-    ]
-    if not matches:
-        raise KeyError((plan_id, version))
-    if len(set(matches)) > 1:
-        raise ValueError('The stored plan version links to conflicting assessments')
-    return matches[0]
+    if assessment.incident_id != result.plan.incident_id or not assessment.investigation_id:
+        raise ValueError('The stored resolution assessment identity does not match the plan')
+    if assessment.target != result.plan.target.model_dump(mode='json'):
+        raise ValueError('The stored resolution assessment target does not match the plan')
+    return worker.create_plan_with_assessment(result.plan, result.assessment_id)
 
 
 def _result(assessment, decision, reason, plan):

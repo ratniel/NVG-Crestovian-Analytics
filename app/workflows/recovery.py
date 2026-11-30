@@ -141,7 +141,30 @@ class RecoveryExecutor:
             return self._needs_review(plan, str(error))
 
     def verify(self, plan_id, version):
-        plan = RecoveryPlan.model_validate(self.worker.get_plan(plan_id, version)['plan'])
+        stored = self.worker.get_plan(plan_id, version)
+        plan = RecoveryPlan.model_validate(stored['plan'])
+        approval = stored.get('approval')
+        if (
+            not isinstance(approval, dict)
+            or approval.get('plan_id') != plan_id
+            or approval.get('version') != version
+            or approval.get('target') != plan.target.model_dump(mode='json')
+        ):
+            return self._needs_review(plan, 'The exact stored approval is required for verification.')
+
+        for operation in plan.operations:
+            record = self._operation_record(plan, operation)
+            if (
+                not isinstance(record, dict)
+                or record.get('plan_id') != plan_id
+                or record.get('version') != version
+                or record.get('incident_id') != plan.incident_id
+                or record.get('operation') != operation.model_dump(mode='json')
+                or record.get('status') != 'succeeded'
+                or not isinstance(record.get('result'), dict)
+            ):
+                return self._needs_review(plan, 'The exact stored operation result is required for verification.')
+
         selected = [operation for operation in plan.operations if operation.kind == 'rerun_task']
         if not selected:
             return self._needs_review(plan, 'No exact task rerun is present to verify.')

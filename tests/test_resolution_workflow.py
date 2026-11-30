@@ -1,11 +1,11 @@
 import pytest
 
 from app.agents.runtime import AgentAssessment
+from app.agents.context import EvidenceItem
 from app.domain.models import ActionTarget, PlanOperation, RecoveryPlan, ResolveRequest, TriageDecision
 from app.workflows.resolution import (
     ResolutionResult,
     assemble_recovery_plan,
-    assessment_id_for_plan,
     independent_resolution_request,
     store_resolution_result,
 )
@@ -111,13 +111,33 @@ def test_resolution_request_does_not_forward_triage_conclusions():
             reasoning='A stale conclusion must not guide this investigation.',
             confidence='high',
             cause='unverified cause',
+            evidence_refs=['evidence:triage:config:1'],
+            investigation_id='triage-investigation',
+            assessment_id='triage-assessment',
         ),
+        incident_id='incident-1',
     )
 
-    independent = independent_resolution_request(request_with_triage)
+    fact = EvidenceItem(
+        reference='evidence:triage:config:1',
+        source='airflow.configuration',
+        available=True,
+        authority='verified',
+        data={'exists': True, 'value': 'legacy_user_id'},
+    )
 
-    assert independent.target == selected
-    assert independent.triage is None
+    class Runner:
+        def triage_facts(self, request, incident_id):
+            assert request.triage.assessment_id == 'triage-assessment'
+            assert incident_id == 'incident-1'
+            return [fact]
+
+    independent = independent_resolution_request(request_with_triage, Runner())
+
+    assert independent.request.target == selected
+    assert independent.request.triage is None
+    assert independent.gathered_facts == (fact,)
+    assert independent.gathered_facts[0].reference == fact.reference
 
 
 def test_plan_for_another_run_is_rejected_before_it_can_reach_review():
@@ -171,6 +191,10 @@ def test_plan_version_links_to_its_stored_assessment_id():
         confidence='high',
         evidence_refs=['catalog:pl_crm_sync'],
         missing_evidence=[],
+        incident_id='incident-linked',
+        investigation_id='resolve-investigation-7',
+        assessment_id='assessment-7',
+        target=target().model_dump(mode='json'),
     )
     plan = RecoveryPlan(
         plan_id='plan-linked',
@@ -190,32 +214,106 @@ def test_plan_version_links_to_its_stored_assessment_id():
 
     class Worker:
         def __init__(self):
-            self.plan = None
-            self.activity = []
+            self.stored = []
 
-        def create_plan(self, selected_plan):
-            self.plan = selected_plan.model_dump(mode='json')
-            return self.plan
-
-        def get_plan(self, plan_id, version):
-            return {'plan': self.plan}
-
-        def get_incident(self, incident_id):
-            return {'activity': self.activity}
-
-        def record_activity(self, incident_id, document):
-            self.activity.append(document)
+        def create_plan_with_assessment(self, selected_plan, assessment_id):
+            self.stored.append((selected_plan, assessment_id))
+            return selected_plan.model_dump(mode='json')
 
     worker = Worker()
 
-    assert store_resolution_result(worker, result) is True
-    assert store_resolution_result(worker, result) is False
-    assert assessment_id_for_plan(worker, 'plan-linked', 1) == 'assessment-7'
-    assert worker.activity == [
-        {
-            'kind': 'resolution_plan_assessment',
-            'plan_id': 'plan-linked',
-            'version': 1,
-            'assessment_id': 'assessment-7',
-        }
-    ]
+    stored = store_resolution_result(worker, result)
+
+    assert stored['plan_id'] == 'plan-linked'
+    assert worker.stored == [(plan, 'assessment-7')]
+
+
+def test_plan_target_must_match_the_assessed_target_without_request_target():
+    selected_request = request().model_copy(update={'target': None})
+    assessed_target = target()
+    wrong_target = assessed_target.model_copy(update={'run_id': 'another-run'})
+    assessment = AgentAssessment(
+        action='retry',
+        reasoning='The evidence supports another attempt.',
+        confidence='medium',
+        evidence_refs=['event:failure-1'],
+        missing_evidence=[],
+        target=assessed_target.model_dump(mode='json'),
+    )
+
+    class Adapter:
+        def prepare_plan(self, selected_request, incident_id, selected_assessment, attempt_history=None):
+            return RecoveryPlan(
+                plan_id='plan-wrong-assessed-target',
+                incident_id=incident_id,
+                target=wrong_target,
+                reasoning=selected_assessment.reasoning,
+            )
+
+    with pytest.raises(ValueError, match='selected incident target'):
+        assemble_recovery_plan(selected_request, 'incident-1', assessment, Adapter())
+
+
+def test_plan_storage_rejects_mismatched_assessment_identity():
+    assessment = AgentAssessment(
+        action='skip',
+        reasoning='The pipeline is retired.',
+        confidence='high',
+        evidence_refs=['catalog:pl_crm_sync'],
+        missing_evidence=[],
+        incident_id='another-incident',
+        investigation_id='resolve-investigation-7',
+        assessment_id='assessment-7',
+        target=target().model_dump(mode='json'),
+    )
+    plan = RecoveryPlan(
+        plan_id='plan-linked',
+        incident_id='incident-linked',
+        target=target(),
+        action='skip',
+        proposed_action='skip',
+        reasoning=assessment.reasoning,
+    )
+    result = ResolutionResult(
+        model_assessment=assessment,
+        policy_decision='skip',
+        policy_reason=None,
+        plan=plan,
+        assessment_id='assessment-7',
+    )
+
+    class Worker:
+        def create_plan_with_assessment(self, *args):
+            raise AssertionError('A mismatched assessment must not be stored')
+
+    with pytest.raises(ValueError, match='identity'):
+        store_resolution_result(Worker(), result)
+
+
+def test_retry_without_a_registered_policy_is_not_executable():
+    selected_request = request().model_copy(update={'pipeline_type': 'stream_consumer'})
+    assessment = AgentAssessment(
+        action='retry',
+        reasoning='The evidence supports another attempt.',
+        confidence='medium',
+        evidence_refs=['event:failure-1'],
+        missing_evidence=[],
+    )
+
+    class Adapter:
+        def prepare_plan(self, selected_request, incident_id, selected_assessment, attempt_history=None):
+            return RecoveryPlan(
+                plan_id='unknown-policy-plan',
+                incident_id=incident_id,
+                pipeline_type='stream_consumer',
+                target=selected_request.target,
+                action='retry',
+                executable=True,
+                reasoning=selected_assessment.reasoning,
+            )
+
+    result = assemble_recovery_plan(selected_request, 'incident-1', assessment, Adapter())
+
+    assert result.policy_decision == 'escalate'
+    assert result.plan.executable is False
+    assert result.plan.operations[0].kind == 'manual'
