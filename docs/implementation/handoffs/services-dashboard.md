@@ -2,30 +2,49 @@
 
 ## Changes
 
-The dashboard shows incidents, review plans, recovery results, and task evidence.
-The page supports search, incident tabs, and a narrow layout.
-The dashboard sends reviewer feedback with an idempotent request ID.
+The dashboard shows incident summaries, review plans, and recovery results.
+It uses one batched summary read for the incident list.
+It loads plan approval data only for the selected incident.
+It keeps the selected incident when the incident stays in the active tab.
 
-The public `/triage` route stores a triage assessment.
+The public `/triage` route stores the triage assessment.
 The worker sends accepted triage cases to the private resolution service.
-The resolver stores a plan and its assessment link.
+The resolver stores each plan with its assessment link in one transaction.
 The resolver does not execute a recovery action.
-The reviewer route rejects the selected plan version and queues one new investigation.
+The reviewer route rejects the selected plan and queues one new investigation.
+
+The resolver checks the stored triage identity and exact task target.
+It gives the resolution agent only cited triage facts.
+It does not give the resolution agent the triage conclusion.
+
+## Integration commits
+
+The integrated base is `dc9cc7d`.
+The services commits are `a8374ad` and `770665f`.
 
 ## Screenshots
 
 The tryout image shows a plan that awaits review.
 The resolution image shows a synthetic confirmed incident with task results and approval evidence.
-The local fixture server supplies both images.
-The fixture server does not write to the application.
+The fixture server supplied both images.
+The fixture server did not write to the application.
+The screenshots use synthetic data.
+They do not show a live recovery.
 
 ## Checks
 
-The focused resolution, review, worker, and public triage tests passed.
-The dashboard helper tests passed.
-Python compile checks, JavaScript syntax checks, and `git diff --check` passed.
-The service test that needs PostgreSQL could not run because the sandbox blocked the database connection.
+The focused Python checks passed: 34 tests.
+The dashboard helper checks passed: 8 tests.
+Python compile checks passed.
+JavaScript syntax checks passed.
+`git diff --check` passed.
+
+The PostgreSQL service test could not run because the sandbox blocked the local database connection.
 The live Airflow service and live model provider were not checked.
 
-The screenshots use synthetic data.
-They do not show results from a live recovery.
+## Blocker
+
+`Worker.get_plan()` does not return the linked resolution assessment ID.
+The reviewer retry route needs this ID.
+It returns `409` until the shared storage reader returns the ID.
+The route does not add a second SQL query.
