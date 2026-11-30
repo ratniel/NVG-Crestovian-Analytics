@@ -1,0 +1,123 @@
+# Foundation handoff
+
+## Branch and commits
+
+- Branch: `codex/shared-foundation`.
+- Worktree: `/Users/ratniel/.codex/worktrees/d4f6/NVG-Crestovian-Analytics`.
+- Baseline commit: `39877292b540be700c873a985238f5c0a986c0c9`.
+- Final implementation commit: `0b4f664d7eab38cbd8109657a727a8d882f6031c`.
+
+## Shared context
+
+Use `app.agents.context` for agent context and evidence models.
+Use `build_initial_context` to build one investigation context.
+Use `register_context_evidence` to store its initial evidence.
+The context includes stable references for each supplied section.
+It marks missing evidence as unavailable.
+It records unknown observation times as `null`.
+It limits prior run history to seven entries.
+It marks bounded text and evidence.
+It removes credentials and nested triage conclusions from resolution input.
+It adds configuration only for the `web_analytics` target.
+
+```python
+build_initial_context(
+    *,
+    identity: InvestigationIdentity,
+    target: Any = None,
+    catalog: Any = None,
+    original_observation: Any = None,
+    attempt_history: list[Any] | None = None,
+    prior_run_history: list[Any] | None = None,
+    fresh_state: Any = None,
+    remaining_requests: int,
+    evidence: list[EvidenceItem] | None = None,
+    investigation_question: str | None = None,
+    configuration: Any = None,
+    gathered_facts: list[EvidenceItem] | None = None,
+    reviewer_feedback: str | None = None,
+    previous_resolution: Any = None,
+) -> InvestigationContext
+```
+
+`InvestigationIdentity` fields are `incident_id`, `investigation_id`, `agent`, and `request_id`.
+`EvidenceItem` fields are `reference`, `source`, `observed_at`, `available`, `authority`, `data`, `truncated`, and `error`.
+`AssessmentIdentity` fields are `assessment_id`, `incident_id`, `investigation_id`, and `call_id`.
+`StoredAssessment` carries the identity, agent, target, status, action, reasoning, confidence, cause, evidence references, missing evidence, investigation question, and stop reason.
+`StoredAssessment` checks the sentence and word limits for its agent.
+
+## Storage interfaces
+
+Use `InvestigationStore.create_or_get` for idempotent request delivery.
+Use a new `request_id` for a confirmed new resolution investigation.
+The new investigation keeps the incident ID and starts a fresh allowance.
+Use `Worker.reserve_model_call` for each provider request.
+Pass the investigation ID and the agent request limit.
+This call reserves the request and daily budget in one transaction.
+The triage limit is 3 requests.
+The resolution limit is 5 requests.
+The shared UTC-day budget defaults to `$3.00`.
+Use `InvestigationStore.reserve_evidence_read` for per-investigation read limits.
+The triage read limit is 2.
+The resolution read limit is 4.
+
+```python
+InvestigationStore.create_or_get(
+    *, incident_id: str, agent: str, request_id: str | None = None,
+    investigation_id: str | None = None,
+) -> tuple[InvestigationIdentity, bool]
+
+InvestigationStore.reserve_evidence_read(
+    *, investigation_id: str, read_id: str, read_limit: int,
+) -> dict
+
+Worker.reject_plan_and_queue_resolution(
+    *, plan_id: str, version: int, request_id: str,
+    prior_assessment_id: str, reviewer_feedback: str | None = None,
+) -> tuple[InvestigationIdentity, bool]
+```
+
+`Worker.reject_plan_and_queue_resolution` rejects the exact latest unapproved plan.
+It stores the feedback and prior assessment link.
+It creates or reuses one resolution investigation.
+It queues one resolution job in the same transaction.
+It uses the plan row lock that approval uses.
+It returns the investigation identity and a created flag.
+`False` means the request reused its stored investigation and job.
+The method rejects stale, approved, or executing plans.
+
+Use `InvestigationStore.save_triage_and_queue_resolution` for background triage handoff.
+It stores the assessment before it queues resolution.
+Public triage must not call this method.
+Use `InvestigationStore.save_assessment` for a final assessment.
+Pass `call_id=None` when no provider response exists.
+
+The database migration adds investigation, request, evidence, and assessment tables.
+It adds `investigation_id` to `model_calls`.
+It keeps the existing incident, plan, approval, operation, and budget records.
+The existing `budget_days` and `model_calls` tables remain the daily ledger.
+
+## Ownership
+
+Foundation owns `app/config.py`, `app/domain/`, `app/storage/`, and `app/agents/context.py`.
+Foundation owns the migration commit and its compatibility imports.
+Triage owns `app/agents/triage_agent.py`, `app/agents/runtime.py`, `app/agents/tools.py`, its prompt, provider integration, and triage workflow.
+Resolution owns `app/agents/resolve_agent.py`, its prompt, resolution workflow, recovery workflow, and Airflow integration.
+Service work owns API routes, the worker entry point, job delivery, dashboard behavior, and service clients.
+Use the shared storage methods above.
+Do not copy request counters, budget checks, or plan rejection rules.
+
+## Checks and limits
+
+The context, model pricing, triage route, and Airflow adapter checks passed.
+The combined check ran 42 tests.
+Python compile checks passed.
+The three application entry modules imported successfully.
+The storage tests cover request limits, daily budget rollback, evidence limits, duplicate delivery, and atomic Resolve again.
+The storage tests could not connect to PostgreSQL.
+The sandbox denied the local connection to `127.0.0.1:5432`.
+The tests stopped before database initialization.
+No stack was started or stopped.
+No supplied `airflow/` or `mock_data/` file changed.
+Run the storage checks with the permitted isolated PostgreSQL test database.
+Do not use the application incident database for these checks.
