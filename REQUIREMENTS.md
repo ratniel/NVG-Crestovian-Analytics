@@ -8,7 +8,7 @@ This file records the requested capabilities. It does not record completed imple
 2. Provide an incident classifier. Use logs and pipeline notes to select `retry`, `skip`, or `escalate`.
 3. Track token use for each model call and incident. Estimate cost when model prices are available. Decide the storage format later. CSV and TSV remain options.
 4. Use Arize Phoenix for traceability. Record input context, model calls, tool calls, outputs, and actions for each agent.
-5. Use separate services for the triage and resolution agents. See [Select agent boundaries and workflow ownership](docs/wayfinder/issues/agent-boundaries.md) for the decision.
+5. Use separate services for the triage and resolution agents.
 6. Provide a live incident dashboard. Show the current incident, agent activity, agent communication, and task history. Permit human approval or rejection of proposed actions.
 7. Create an evaluation dataset for core behavior and edge cases. Include expected decisions, supporting evidence, and prohibited actions.
 8. Record every failed task attempt, including native retry attempts. Handle failures with native retries remaining through deterministic code. Call `POST /triage` after native retries are exhausted. Preserve immediate policy escalation through code.

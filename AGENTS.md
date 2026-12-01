@@ -63,12 +63,3 @@ Do not claim full conformity without a vocabulary and rule review.
 
 Use the [official ASD-STE100 reference](https://www.asd-ste100.org/assets/files/ASD-STE100_ISSUE9.pdf).
 The [official FAQ](https://asd-ste100.org/STE_faq.html) identifies Issue 9 as the current issue.
-
-## Implementation reference
-
-Use `docs/wayfinder/implementation-brief.md` for the agreed MVP behavior.
-Use `docs/implementation/agent-investigation-contract.md` for the revised investigation contract.
-The revised contract takes precedence over earlier investigation defaults.
-Use `docs/implementation/agent-directory-structure.md` for the approved application layout.
-Use `docs/implementation/README.md` for implementation tickets and dependencies.
-Keep the decision record when a constraint changes.

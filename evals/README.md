@@ -70,7 +70,6 @@ Run `make demo-verify-six` for six controlled actual-model cases.
 This command does not run Airflow callbacks or execute recovery.
 Run `make demo` for one fresh Airflow run through real callbacks and running services.
 The live demo leaves recovery plans for human approval.
-See [the demo handoff](../docs/implementation/handoffs/demo-commands.md) for results and limits.
 The current record does not establish all-six live acceptance.
 
 ## Dataset limits

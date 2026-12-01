@@ -48,7 +48,6 @@ make setup
 The setup command creates `.env` when it is absent.
 It fills empty local credentials and preserves existing values.
 For an existing stack, keep its PostgreSQL credentials and Airflow keys.
-See [the existing-stack instructions](docs/local-testing.md#preserve-an-existing-stack) before changing them.
 
 Set these values in `.env`.
 Replace the API key placeholder with your OpenRouter API key.
@@ -253,11 +252,3 @@ Use its stored verification result to inspect the recovery outcome.
 Live acceptance for all six scenarios remains incomplete.
 The latest six model checks stopped on HTTP 429 responses.
 The accelerated retry path and updated Phoenix wait still need a new live callback check.
-
-## Further reading
-
-- Read [the local setup guide](docs/local-testing.md) for existing-stack configuration.
-- Use [the manual test checklist](docs/manual-testing.md) for dashboard and recovery checks.
-- Read [the demo command guide](docs/implementation/handoffs/demo-commands.md) for scenario controls.
-- Read [the investigation contract](docs/implementation/agent-investigation-contract.md) for the agreed agent behavior.
-- The [assignment responses](SUBMISSION.md) are under review.

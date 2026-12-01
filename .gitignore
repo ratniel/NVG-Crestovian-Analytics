@@ -9,3 +9,10 @@ dist/
 
 # Keep local chat snapshots out of commits.
 /agent-transcripts/
+
+# Keep removed planning and agent documents out of future commits.
+/RESOLVE_AGENT.md
+/TRIAGE_AGENT.md
+/docs/
+/research/
+/wayfinder/
