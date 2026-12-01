@@ -13,6 +13,8 @@ dist/
 # Keep removed planning and agent documents out of future commits.
 /RESOLVE_AGENT.md
 /TRIAGE_AGENT.md
+/AGENTS.md
+/REQUIREMENTS.md
 /docs/
 /research/
 /wayfinder/
