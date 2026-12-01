@@ -1,6 +1,7 @@
 """Evaluate selected sample decisions and separate operational stage checks."""
 import argparse
 from contextlib import redirect_stdout
+from decimal import Decimal
 import io
 import json
 import os
@@ -57,9 +58,25 @@ class SampleEvidence:
 def evaluate_case(case, worker, *, model=False, settings=None):
     provider_requests = []
 
-    def forbidden_provider(request):
-        provider_requests.append(True)
-        raise AssertionError('An offline policy case contacted the provider')
+    def offline_provider(request):
+        body = json.loads(request.content)
+        provider_requests.append(body)
+        if len(provider_requests) == 1:
+            name, arguments = 'read_evidence', {'kind': 'catalog'}
+        else:
+            evidence = json.loads(body['messages'][-1]['content'])
+            name, arguments = 'record_assessment', {
+                'action': 'retry', 'reasoning': 'The available evidence supports a retry.',
+                'confidence': 'medium', 'evidence_refs': [evidence['reference']], 'missing_evidence': [],
+            }
+        return httpx.Response(200, json={
+            'id': 'offline-evaluation', 'object': 'chat.completion', 'created': 1, 'model': body['model'],
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': None, 'tool_calls': [{
+                'id': 'offline-' + str(len(provider_requests)), 'type': 'function',
+                'function': {'name': name, 'arguments': json.dumps(arguments)},
+            }]}, 'finish_reason': 'tool_calls'}],
+            'usage': {'prompt_tokens': 100, 'completion_tokens': 20, 'total_tokens': 120},
+        })
 
     # Expected values stay outside the runner, backend, and event.
     inputs = case['input']
@@ -72,8 +89,9 @@ def evaluate_case(case, worker, *, model=False, settings=None):
         task_id = {'crm_sync': 'extract_from_salesforce', 'report_export': 'upload_to_portal'}[dag_id]
         event['target'] = {'airflow_instance': 'evaluation-sample', 'dag_id': dag_id, 'run_id': event['event_id'], 'task_id': task_id, 'map_index': -1, 'observed_try_number': 1}
         event['attempt_history'] = [{'try_number': 1, 'state': 'failed', 'observed_at': event['timestamp'], 'evidence_refs': ['sample:failed-attempt']}]
-    transport = None if model else httpx.MockTransport(forbidden_provider)
-    runner = AgentRunner(worker, backend, transport=transport, settings=settings or ModelSettings(api_key='offline-unused'))
+    offline_settings = ModelSettings(api_key='offline-unused', input_price=Decimal('0'), output_price=Decimal('0'), price_source='offline-evaluation')
+    transport = None if model else httpx.MockTransport(offline_provider)
+    runner = AgentRunner(worker, backend, transport=transport, settings=settings or offline_settings)
     with TestClient(create_app(worker=worker, adapter=backend, runner=runner)) as client:
         response = client.post('/triage', json=event)
         decision = response.json()
@@ -84,7 +102,13 @@ def evaluate_case(case, worker, *, model=False, settings=None):
     expected = case['expected']
     status_matches = response.status_code == expected.get('http_status', 200)
     action_matches = 'action' not in expected or decision.get('action') == expected['action']
-    passed = status_matches and action_matches and not operations and not provider_requests
+    assessment_valid = (
+        response.status_code == 422 and not calls and not provider_requests
+        or response.status_code == 200 and len(calls) == 2 and len(provider_requests) == 2
+        and decision.get('investigation_status') == 'completed'
+        and bool(decision.get('investigation_id') and decision.get('assessment_id') and decision.get('call_id'))
+    )
+    passed = status_matches and action_matches and not operations and (assessment_valid if not model else True)
     result = {
         'case_id': case['id'], 'status': 'passed' if passed else 'failed',
         'http_status': response.status_code, 'action': decision.get('action'),
@@ -92,6 +116,9 @@ def evaluate_case(case, worker, *, model=False, settings=None):
         'evidence_refs': decision.get('evidence_refs', []), 'missing_evidence': decision.get('missing_evidence', []),
         'model_requests': len(calls), 'operations': len(operations),
     }
+    if not model:
+        result['investigation_status'] = decision.get('investigation_status')
+        result['assessment_id'] = decision.get('assessment_id')
     if model:
         valid = bool(calls) and decision.get('missing_evidence') != ['validated agent assessment']
         result['status'] = 'passed' if passed and valid else 'failed'
@@ -128,7 +155,7 @@ def stage_checks():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--offline', action='store_true', help='Run policy and operational checks without provider requests. This is the default.')
+    mode.add_argument('--offline', action='store_true', help='Run policy and operational checks with a mocked provider. This is the default.')
     mode.add_argument('--model', action='store_true', help='Send two sample cases to the configured provider through the shared PostgreSQL budget.')
     parser.add_argument('--output', type=Path, help='Write the JSON report to this file.')
     args = parser.parse_args()

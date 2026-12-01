@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.agent_runtime import AgentRunner, ModelSettings
 from app.main import create_app
+from scripts.evaluate import evaluate_case
 from tests.test_worker import worker
 
 
@@ -42,3 +43,18 @@ def test_policy_samples_use_provider_and_keep_policy_decisions(worker, case_id, 
         else:
             assert requests == []
         assert worker.claim_job('test-evaluation') is None
+
+
+def test_offline_evaluator_uses_mock_assessment_and_keeps_policy_result(worker):
+    from pathlib import Path
+    cases = json.loads((Path(__file__).resolve().parents[1] / 'evals/cases.json').read_text())
+    case = next(case for case in cases if case['id'] == 'D07')
+
+    result = evaluate_case(case, worker)
+
+    assert result['status'] == 'passed'
+    assert result['action'] == 'escalate'
+    assert result['investigation_status'] == 'completed'
+    assert result['assessment_id']
+    assert result['model_requests'] == 2
+    assert result['operations'] == 0
