@@ -12,8 +12,9 @@
 
 set -euo pipefail
 
-AIRFLOW_URL="http://localhost:8080"
-AUTH="admin:admin"
+AIRFLOW_URL="${AIRFLOW_URL:-http://127.0.0.1:8080}"
+AUTH="${AIRFLOW_USER:?Set AIRFLOW_USER}:${AIRFLOW_PASSWORD:?Set AIRFLOW_PASSWORD}"
+POSTGRES_USER="${POSTGRES_USER:?Set POSTGRES_USER}"
 
 # ── Colours ──────────────────────────────────────────────────────────────────
 bold()   { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -85,7 +86,7 @@ green "  All DAGs parsed."
 
 # ── Step 3: Seed historical run data ─────────────────────────────────────────
 bold "==> Seeding 7 days of historical run data..."
-docker compose exec -T postgres psql -U airflow -q \
+docker compose exec -T postgres psql -U "$POSTGRES_USER" -q \
     -f /seed/seed_history.sql
 green "  Historical run data seeded."
 
@@ -96,7 +97,7 @@ green "  Variable seeded: web_analytics_user_column=user_uuid"
 
 # ── Step 5: Seed current failure states ──────────────────────────────────────
 bold "==> Seeding current failure states..."
-docker compose exec -T postgres psql -U airflow -q -c "
+docker compose exec -T postgres psql -U "$POSTGRES_USER" -q -c "
     INSERT INTO eval_scenario_state (dag_id, failure_mode, retry_count_remaining, error_code)
     VALUES
         ('crm_sync',      'transient',       2, 'SALESFORCE_TIMEOUT'),
@@ -171,7 +172,7 @@ done
 echo ""
 bold "── Ready ────────────────────────────────────────────────────────────────"
 echo ""
-echo "  Airflow UI:  http://localhost:8080  (admin / admin)"
+echo "  Airflow UI:  ${AIRFLOW_URL}. Use the credentials in .env."
 echo "  REST API:    http://localhost:8080/api/v1"
 echo ""
 echo "  Runs are in progress — some will still be running or queued."

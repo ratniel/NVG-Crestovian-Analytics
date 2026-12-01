@@ -12,6 +12,7 @@ publish_risk_scores run only once the fetch succeeds.
 from datetime import datetime, timedelta
 
 from airflow import DAG
+from pipeline_callbacks import capture_failure
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
@@ -59,6 +60,8 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     default_args={
+        "on_failure_callback": capture_failure,
+        "on_retry_callback": capture_failure,
         "retries": 2,
         "retry_delay": timedelta(minutes=5),
         "owner": "risk-platform",

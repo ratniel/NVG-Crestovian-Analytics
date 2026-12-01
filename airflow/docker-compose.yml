@@ -1,92 +1,188 @@
+name: airflow
+
+x-app-common: &app-common
+  env_file:
+    - ../.env
+  environment:
+    DATABASE_URL: ${COMPOSE_DATABASE_URL:?Run make setup-env}
+    DATABASE_SCHEMA: pipeline_app
+    SCHEMA_DATABASE_URL: ${COMPOSE_DATABASE_URL:?Run make setup-env}
+    AIRFLOW_URL: http://airflow-webserver:8080
+    AIRFLOW_INSTANCE: local
+    RESOLUTION_SERVICE_URL: http://resolver:8001
+    TRIAGE_SERVICE_URL: http://triage:8000
+    PHOENIX_COLLECTOR_ENDPOINT: http://phoenix:6006/v1/traces
+  restart: unless-stopped
+  init: true
+
 x-airflow-common: &airflow-common
-  image: apache/airflow:2.9.3
+  image: apache/airflow:2.9.3@sha256:0188b06abb250caccc48bb6d00fde5e74a211273f78b0d143bc4d63f2b67412d
   environment: &airflow-common-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-    AIRFLOW__CORE__FERNET_KEY: 'ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg='
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${AIRFLOW_DATABASE_URL:?Run make setup-env}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
-    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth
     AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: '30'
-    # Default stale_dag_threshold is 50s — too short when the file-processor
-    # subprocess has cold-start overhead on Docker Desktop. Set high so DAGs
-    # are never deactivated between processor runs.
     AIRFLOW__SCHEDULER__STALE_DAG_THRESHOLD: '3600'
-    # Process files on every scan cycle (not subject to per-file cooldown).
     AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: '0'
-    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
-    AIRFLOW__WEBSERVER__SECRET_KEY: 'crestovian-eval-secret'
-    # Makes postgres_default connection available to DAGs without UI setup
-    AIRFLOW_CONN_POSTGRES_DEFAULT: 'postgresql://airflow:airflow@postgres:5432/airflow'
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'false'
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:?Set AIRFLOW_WEBSERVER_SECRET_KEY in .env}
+    AIRFLOW_CONN_POSTGRES_DEFAULT: ${COMPOSE_DATABASE_URL:?Run make setup-env}
+    PIPELINE_EVENTS_URL: http://triage:8000/events
+    AIRFLOW_INSTANCE: local
   volumes:
-    - ./dags:/opt/airflow/dags:rw
+    - ./dags:/opt/airflow/dags:ro
     - airflow-logs:/opt/airflow/logs
   user: "${AIRFLOW_UID:-50000}:0"
-  depends_on: &airflow-common-depends-on
-    postgres:
-      condition: service_healthy
 
 services:
   postgres:
-    image: postgres:15
+    image: postgres:15@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd
     environment:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: airflow
     volumes:
       - postgres-db-volume:/var/lib/postgresql/data
-      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/01_init_db.sql
-      # seed_history.sql is mounted OUTSIDE /docker-entrypoint-initdb.d on purpose:
-      # it depends on Airflow's own tables (dag_run, log_template), which don't
-      # exist at Postgres init time. bootstrap.sh runs it from this path after
-      # `airflow db migrate` completes.
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/01_init_db.sql:ro
       - ./scripts/seed_history.sql:/seed/seed_history.sql:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "airflow"]
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}"']
       interval: 5s
       retries: 10
       start_period: 30s
-    restart: always
+    restart: unless-stopped
     ports:
-      - "5432:5432"
+      - 127.0.0.1:5432:5432
+
+  phoenix:
+    image: arizephoenix/phoenix@sha256:431274c2e151c0341a3bb44e2c7381a9c2115f744bd57fd9b2ecee0c58299eab
+    environment:
+      PHOENIX_HOST: 0.0.0.0
+      PHOENIX_ENABLE_AUTH: 'false'
+      PHOENIX_ALLOW_EXTERNAL_RESOURCES: 'false'
+      PHOENIX_DISABLE_AGENT_ASSISTANT: 'true'
+      PHOENIX_ENABLE_MCP_SERVER: 'false'
+      PHOENIX_WORKING_DIR: /mnt/data
+    volumes:
+      - phoenix-data:/mnt/data
+    ports:
+      - 127.0.0.1:6006:6006
+    healthcheck:
+      test: [CMD, /usr/bin/python3.13, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6006/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+
+  triage:
+    <<: *app-common
+    image: pipeline-triage:local
+    build:
+      context: ..
+      dockerfile: Dockerfile.triage
+    ports:
+      - 127.0.0.1:8000:8000
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      phoenix:
+        condition: service_healthy
+
+  resolver:
+    <<: *app-common
+    image: pipeline-resolver:local
+    build:
+      context: ..
+      dockerfile: Dockerfile.resolve
+    expose:
+      - '8001'
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      phoenix:
+        condition: service_healthy
+
+  worker:
+    <<: *app-common
+    image: pipeline-triage:local
+    build:
+      context: ..
+      dockerfile: Dockerfile.triage
+    command: [python, -m, app.worker_main]
+    stop_grace_period: 30s
+    depends_on:
+      triage:
+        condition: service_healthy
+      resolver:
+        condition: service_healthy
+      airflow-webserver:
+        condition: service_healthy
+
+  airflow-permissions:
+    image: apache/airflow:2.9.3@sha256:0188b06abb250caccc48bb6d00fde5e74a211273f78b0d143bc4d63f2b67412d
+    user: '0:0'
+    entrypoint: /bin/bash
+    command:
+      - -ec
+      - |
+        mkdir -p /opt/airflow/logs/scheduler
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs
+    volumes:
+      - airflow-logs:/opt/airflow/logs
 
   airflow-init:
     <<: *airflow-common
     entrypoint: /bin/bash
     command:
-      - -c
+      - -ec
       - |
         airflow db migrate
         airflow users create \
-          --username admin \
+          --username "$${_AIRFLOW_WWW_USER_USERNAME}" \
           --firstname Admin \
           --lastname Evaluator \
           --role Admin \
           --email admin@crestovian.example \
-          --password admin || true
-        airflow dags reserialize 2>/dev/null || true
-        echo "Airflow initialized successfully."
+          --password "$${_AIRFLOW_WWW_USER_PASSWORD}" || true
     environment:
       <<: *airflow-common-env
-    user: "0:0"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_USER:?Set AIRFLOW_USER in .env}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_PASSWORD:?Set AIRFLOW_PASSWORD in .env}
     depends_on:
       postgres:
         condition: service_healthy
+      airflow-permissions:
+        condition: service_completed_successfully
 
   airflow-webserver:
     <<: *airflow-common
     command: webserver
     ports:
-      - "8080:8080"
+      - 127.0.0.1:8080:8080
     healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
-      interval: 30s
+      test: [CMD, curl, --fail, http://localhost:8080/health]
+      interval: 10s
       timeout: 10s
-      retries: 5
+      retries: 12
       start_period: 30s
-    restart: always
+    restart: unless-stopped
     depends_on:
-      <<: *airflow-common-depends-on
       airflow-init:
         condition: service_completed_successfully
 
@@ -94,17 +190,19 @@ services:
     <<: *airflow-common
     command: scheduler
     healthcheck:
-      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\""]
+      test: [CMD-SHELL, 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
       interval: 30s
       timeout: 10s
       retries: 5
       start_period: 30s
-    restart: always
+    restart: unless-stopped
     depends_on:
-      <<: *airflow-common-depends-on
       airflow-init:
         condition: service_completed_successfully
+      triage:
+        condition: service_healthy
 
 volumes:
   postgres-db-volume:
   airflow-logs:
+  phoenix-data:

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Pipeline incidents</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/dashboard.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#incident-detail">Skip to incident</a>
+  <header class="topbar">
+    <div class="brand"><p class="eyebrow">Data operations</p><h1>Pipeline incidents</h1></div>
+    <div class="topbar-actions">
+      <div class="connection" aria-live="polite"><span id="connection-status">Connecting</span><span id="last-updated" class="muted">Waiting for first refresh</span></div>
+      <button id="refresh" type="button" aria-label="Refresh incidents now">Refresh</button>
+      <details id="settings" class="settings">
+        <summary>Settings</summary>
+        <div class="settings-body">
+          <label for="reviewer-name">Reviewer name</label>
+          <input id="reviewer-name" name="reviewer_name" maxlength="120" autocomplete="name" aria-describedby="reviewer-help" placeholder="Enter your name">
+          <p id="reviewer-help">This name is an audit label. It is not a verified identity.</p>
+          <label for="poll-interval">Refresh interval (seconds)</label>
+          <input id="poll-interval" type="number" min="2" max="3600" step="1">
+          <p>Applies in this browser. The server default is DASHBOARD_POLL_INTERVAL_MS.</p>
+          <label for="daily-budget">Shared daily model budget (USD)</label>
+          <input id="daily-budget" type="text" readonly aria-describedby="budget-help">
+          <p id="budget-help">The server sets this limit.</p>
+          <p id="settings-status" role="status"></p>
+        </div>
+      </details>
+    </div>
+  </header>
+
+  <div id="error" class="notice error" role="alert" hidden></div>
+  <div id="action-error" class="notice error" role="alert" hidden></div>
+  <p id="message" class="notice" role="status" hidden></p>
+
+  <nav class="tabs" role="tablist" aria-label="Incident status">
+    <button id="tab-awaiting-triage" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-workspace" tabindex="0" data-tab="awaiting-triage">Awaiting triage <span id="count-awaiting-triage">0</span></button>
+    <button id="tab-triaged" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-workspace" tabindex="-1" data-tab="triaged">Triaged <span id="count-triaged">0</span></button>
+    <button id="tab-approved" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-workspace" tabindex="-1" data-tab="approved">Approved <span id="count-approved">0</span></button>
+    <button id="tab-confirmed" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-workspace" tabindex="-1" data-tab="confirmed">Confirmed resolutions <span id="count-confirmed">0</span></button>
+  </nav>
+
+  <section class="overview" aria-label="Shared model budget">
+    <p id="budget">UTC model budget unavailable</p>
+  </section>
+
+  <section id="panel-workspace" class="workspace" role="tabpanel" aria-labelledby="tab-awaiting-triage">
+    <aside class="incident-rail" aria-labelledby="incidents-heading">
+      <div class="section-heading"><h2 id="incidents-heading">Awaiting triage</h2><span id="incident-count" class="muted">0</span></div>
+      <label id="search-label" class="search-label" for="incident-search">Search pipeline or incident ID</label>
+      <input id="incident-search" class="search" type="search" autocomplete="off" placeholder="Search incidents" aria-controls="incident-list">
+      <nav id="incident-list" class="incident-list" aria-label="Awaiting triage incidents"><p class="empty">Loading incidents…</p></nav>
+    </aside>
+    <main id="incident-detail" class="detail" tabindex="-1">
+      <p id="empty-selection" class="empty">Select an incident to inspect its current state.</p>
+      <div id="selected-incident" hidden>
+        <section class="incident-heading">
+          <div class="incident-title-group"><p class="eyebrow">Selected incident</p><h2 id="incident-title"></h2><p id="incident-task" class="task-title"></p></div>
+          <span id="incident-status" class="status"></span>
+        </section>
+        <div class="identity-row">
+          <span>Incident ID</span><code id="incident-id"></code><button id="copy-incident-id" class="quiet-button" type="button" aria-label="Copy incident ID">Copy</button>
+          <span id="incident-run"></span><span id="incident-attempt"></span><span id="incident-observed"></span>
+        </div>
+        <p id="incident-reason" class="incident-reason"></p>
+        <div id="action-area" class="action-area"></div>
+
+        <section id="triage" class="section-block" aria-labelledby="triage-heading"></section>
+        <section id="resolution" class="section-block" aria-labelledby="resolution-heading"></section>
+        <section class="section-block target-section" aria-labelledby="target-heading">
+          <details class="disclosure">
+            <summary id="target-heading">Exact target and native retry state</summary>
+            <div id="incident-target"></div>
+          </details>
+        </section>
+        <section class="section-block" aria-labelledby="plans-heading">
+          <div class="section-heading"><h3 id="plans-heading">Plan review</h3><span class="muted">Stored versions</span></div>
+          <div id="plans"></div>
+        </section>
+        <section class="section-block" aria-labelledby="results-heading">
+          <h3 id="results-heading">Execution and verification</h3>
+          <div id="operations"></div>
+        </section>
+        <details class="section-block disclosure">
+          <summary>Attempt history and original events</summary>
+          <div id="history"></div>
+        </details>
+        <details class="section-block disclosure">
+          <summary>Evidence and task states</summary>
+          <div id="evidence"></div>
+        </details>
+        <details class="section-block disclosure">
+          <summary>Activity, usage, and Phoenix</summary>
+          <div id="usage"></div>
+          <div id="activity"></div>
+        </details>
+      </div>
+    </main>
+  </section>
+
+  <footer class="statusbar" aria-label="Model and trace status">
+    <span id="usage-summary">Model requests: unknown</span>
+    <span id="cost-summary">UTC budget: unavailable</span>
+    <a id="phoenix-link" href="http://localhost:6006/" target="_blank" rel="noopener noreferrer">Phoenix</a>
+    <span id="phoenix-session" class="identifier"></span>
+  </footer>
+
+  <dialog id="resolve-again-dialog" aria-labelledby="resolve-again-title" aria-describedby="resolve-again-description">
+    <form method="dialog" id="resolve-again-form">
+      <h2 id="resolve-again-title">Resolve again?</h2>
+      <p id="resolve-again-description">This action rejects the current unapproved plan and starts a new resolution investigation. The old plan and its results stay in history.</p>
+      <label for="reviewer-reason">Reviewer explanation (optional)</label>
+      <textarea id="reviewer-reason" name="reviewer_reason" rows="3" maxlength="1000"></textarea>
+      <div class="dialog-actions">
+        <button id="cancel-resolve-again" value="cancel">Keep current plan</button>
+        <button id="confirm-resolve-again" class="primary" value="confirm">Reject plan and resolve again</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,147 +1,254 @@
-# Pipeline Triage Agent — Take-Home Assignment
+# Pipeline Triage Agent
 
-**Role**: Senior AI Engineer  
-**Suggested time**: 4–6 hours  
-**Submission**: Return this repo (forked GitHub link) with your code changes and a completed `SUBMISSION.md`
+Pipeline Triage Agent investigates Airflow failures and degraded output.
+It records the evidence behind each `retry`, `skip`, or `escalate` decision.
+A resolution agent investigates repairs and prepares plans for human approval.
+Python executes approved operations and checks task recovery.
 
----
+The dashboard shows each incident's progress, evidence, and stored assessments.
+The same incident ID links both agents, operation records, and Phoenix traces.
 
-## Background
+## How it works
 
-Crestovian Analytics is a data consultancy running 15+ daily ETL and batch pipelines that feed client-facing dashboards and internal reporting systems. When a pipeline fails or produces degraded output, an on-call engineer manually investigates: checking error logs, querying run history, and deciding whether to retry, skip, or escalate. This takes between 30 and 90 minutes per incident.
+1. Airflow sends a failure or degraded output callback to the application.
+2. Python stores the event and checks the task's native retry state.
+3. Triage investigates after native retries finish. Urgent policy cases can escalate earlier.
+4. Resolution investigates when triage supplies an investigation question or a reviewer selects **Resolve**.
+5. The reviewer checks the stored plan and its exact operations.
+6. Python executes the approved plan version and checks recovery in Airflow.
 
-You've been brought in to build a proof-of-concept agentic triage system. The goal is for the agent to handle routine failures autonomously and escalate to a human only when genuinely uncertain. Crestovian also wants to onboard a second pipeline type (`stream_consumer`) next quarter and they've made it clear they don't want a full rewrite to do it.
+Both agents use LlamaIndex `FunctionAgent` instances.
+Resolution receives factual triage evidence. It does not receive triage's conclusion.
+The agents can read evidence and record assessments. They cannot execute remedial writes.
 
----
+Triage permits three model requests. Resolution permits five model requests.
+Each agent reserves its final request for assessment.
+Both agents share a USD 3 budget for each UTC day.
+PostgreSQL stores budget reservations before provider requests start.
 
-## What You're Working With
+## Requirements
 
-### `airflow/`
+- Use Python 3.11 or later.
+- Install `uv`.
+- Start Docker with Compose v2 support.
+- Use an OpenRouter API key for real model requests.
+- Install Node.js if you want to run the dashboard tests.
 
-A local Airflow environment pre-loaded with 6 real DAGs representing the Crestovian pipeline fleet. This is the live system your agent will connect to for the `/resolve` endpoint (see Deliverables).
+Run the commands below from the repository root.
+Use one checkout at a time for the local stack.
 
-| File | Contents |
-|---|---|
-| `docker-compose.yml` | Airflow 2.9 + LocalExecutor + Postgres. One command to start. |
-| `dags/` | 6 pipeline DAGs: `crm_sync`, `market_feed_legacy`, `risk_scores`, `revenue_daily`, `web_analytics`, `report_export` |
-| `scripts/init_db.sql` | Creates evaluation state tables (`eval_scenario_state`, `web_events`) at DB init |
-| `scripts/seed_history.sql` | Seeds 7 days of historical `dag_run` rows; run by `bootstrap.sh` after Airflow migrates |
+## Quick start
 
-Each DAG has a `doc_md` block describing the pipeline's catalog entry — owner, criticality, SLA, downstream dependencies, and operational notes. The Airflow UI (localhost:8080) and REST API are both available once the stack is up.
+Install dependencies and prepare local settings.
 
-### `mock_data/`
-
-| File | Contents |
-|---|---|
-| `pipeline_catalog.json` | Metadata for the 6 pipelines currently managed: owners, SLAs, downstream dependencies, criticality, retry policies, notes, and the `dag_id` each maps to |
-| `run_history.json` | Recent run outcomes per pipeline, including retry counts and any resolution notes |
-
-> **Note on IDs**: `/triage` events use the catalog `pipeline_id` (e.g. `pl_crm_sync`); the live Airflow DAGs use a `dag_id` (e.g. `crm_sync`). Each catalog entry carries an explicit `dag_id` field so you can correlate the two — the mapping is `pl_<dag_id>` for every pipeline **except** `pl_market_feed`, whose DAG is `market_feed_legacy`.
-
-### `app/`
-
-A minimal FastAPI application with a single `POST /triage` endpoint. `triage.py` contains a starting implementation that works for simple cases. You're welcome to refactor or replace it entirely.
-
-### `tests/`
-
-A shallow test stub. It passes.
-
----
-
-## Constraints
-
-These are real constraints for the project. Your design decisions should fit within these contraints.
-
-**1. Cost ceiling: $3.00/day LLM spend**  
-This is a PoC budget. At typical API pricing, with 15+ pipelines running multiple times a day, understand and plan for how this would scale into production.
-
-**2. Ambiguous cases exist**  
-Not every pipeline failure has a clear-cut answer. The agent must be clear in its decisions and when it doesn't know. An agent that confidently produces a wrong answer is worse than one that escalates appropriately.
-
-**3. Extensibility: a second pipeline type is coming**  
-`stream_consumer` pipelines will have different failure modes, different retry semantics, and different escalation rules. Your architecture should accommodate a new pipeline type without restructuring the agent.
-
----
-
-## Deliverables
-
-**1. Working Python system**  
-Must run locally with `uvicorn app.main:app`. The system must expose two endpoints:
-
-- `POST /triage` — processes a pipeline event and returns a structured triage decision. A minimal implementation is provided; improve or replace it.
-- `POST /resolve` — connects to the live Airflow instance, investigates a failing DAG task, takes action (`retry`, `skip`, or `escalate`), and returns what it did. Patching a DAG file or its config is one of the tools available to the agent when the failure is a code bug — the terminal decision it reports is still one of retry / skip / escalate. This endpoint is a stub that raises `NotImplementedError` — you must implement it.
-
-Framework, agent architecture, and LLM provider are your choice.
-
-**2. Completed `SUBMISSION.md`**  
-The template asks you to explain your architecture decisions, how you handled ambiguous events, how your `/resolve` agent decides when it has enough information to act, and how you thought about cost and evaluation. Specificity matters more than length.
-
-**3. A minimal eval**  
-A script or test that validates AI behaviour and that the agent makes sensible decisions. What you test and how you test it is part of the solution. Include it in the repo and reference it in your `SUBMISSION.md`.
-
----
-
-## Getting Started
-
-```bash
-cp .env.example .env
-# Add your API key to .env
-
-uv sync
-
-# Start the Airflow environment (Postgres on :5432, Airflow UI on :8080)
-cd airflow
-docker compose up -d
-
-# Bootstrap the fleet: seeds 7 days of run history, seeds today's failures,
-# and triggers one failing run per pipeline. Takes ~2 minutes.
-./bootstrap.sh
-cd ..
-
-# Run the API
-uv run uvicorn app.main:app --reload
-
-# Run the existing tests
-uv run pytest
+```sh
+make setup
 ```
 
-After bootstrap, the Airflow UI at http://localhost:8080 will show all 6 pipelines with run history and a current failure in each one — a realistic fleet for your agent to investigate.
+The setup command creates `.env` when it is absent.
+It fills empty local credentials and preserves existing values.
+For an existing stack, keep its PostgreSQL credentials and Airflow keys.
 
-To send a triage event manually:
-```bash
-curl -X POST http://localhost:8000/triage \
-  -H "Content-Type: application/json" \
-  -d '{"event_id":"evt_0001","pipeline_id":"pl_crm_sync","pipeline_type":"batch_etl","timestamp":"2026-07-22T02:16:00Z","status":"failed","error_code":"SALESFORCE_TIMEOUT","retry_count":0}'
+Set these values in `.env`.
+Replace the API key placeholder with your OpenRouter API key.
+
+```dotenv
+LLM_API_KEY=your-openrouter-api-key
+LLM_BASE_URL=https://openrouter.ai/api/v1
+LLM_MODEL=openrouter/free
 ```
 
-To call the resolve endpoint once you've implemented it:
-```bash
-curl -X POST http://localhost:8000/resolve \
-  -H "Content-Type: application/json" \
-  -d '{"dag_id":"crm_sync","task_id":"extract_from_salesforce"}'
+Keep `.env` out of Git.
+Set `LLM_MODEL` explicitly because the example file can specify another model.
+
+Build and start the stack.
+
+```sh
+make run
 ```
 
-There is also a Makefile with these commands for convenience
+This command starts the public API, private resolver, worker, Airflow, PostgreSQL, and Phoenix.
+The resolver uses port 8001 inside the Compose network. It has no host port.
 
-The Airflow UI is at http://localhost:8080 (admin / admin). The REST API base is http://localhost:8080/api/v1.
+| Interface | Address |
+| --- | --- |
+| Incident dashboard | [127.0.0.1:8000](http://127.0.0.1:8000) |
+| API documentation | [127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) |
+| Airflow | [127.0.0.1:8080](http://127.0.0.1:8080) |
+| Phoenix | [127.0.0.1:6006](http://127.0.0.1:6006) |
 
----
+Use `AIRFLOW_USER` and `AIRFLOW_PASSWORD` from `.env` to sign in to Airflow.
 
-## What We're Looking For
+## Run a live demo
 
-We care more about how you think than what you produce. A well-reasoned system with honest caveats is more interesting to us than a polished implementation that doesn't acknowledge its gaps.
+Start the stack with `make run` before this step.
+Check the running services.
 
-Specifically:
+```sh
+make demo-prepare
+```
 
-- **Do you identify the limitations of the starting implementation?** A senior engineer should see immediately what's missing and make deliberate choices about what to address.
-- **Are your architecture decisions justified?** The `SUBMISSION.md` matters as much as the code and they should match.
-- **How do you handle uncertainty?** The ambiguous events are the most important part of this assignment. There is no single correct answer and we want to see your reasoning.
-- **Do you think like an engineer building for production?** Cost, observability, and failure modes should be present in your thinking, even if not fully implemented.
+This command checks readiness. It does not start or restart services.
 
----
+Run the web analytics case with one task attempt.
 
-## Submission
+```sh
+make demo RETRIES=0
+```
 
-Return your completed repo as a GitHub link. Make sure `SUBMISSION.md` is filled in and your eval script is present and runnable.
+The command stages the SQL column failure and creates a fresh Airflow run ID.
+Airflow executes the task and sends its real callback.
+The command waits for stored assessments and checks Phoenix spans.
+The dashboard shows the same incident. Airflow shows its DAG run.
+The command leaves the recovery plan for human approval.
 
-If anything in this brief is unclear, make a reasonable assumption and note it in your `SUBMISSION.md`.
+The retry override applies only to the new task instance.
+Run `make demo` without `RETRIES` to retain the DAG's native retry settings.
+The default web case has three retries with five minutes between attempts.
+`make demo-live` is an alias for `make demo`.
+
+An unresolved plan for `web_analytics_user_column` blocks another web demo.
+Fresh run IDs do not remove this shared-configuration conflict.
+Review the existing plan before starting another web demo.
+The command reports the blocking incident and plan.
+
+Use `SCENARIO` to select another pipeline.
+
+```sh
+make demo SCENARIO=crm_sync RETRIES=0
+```
+
+The available scenarios are `crm_sync`, `market_feed_legacy`, `risk_scores`, `revenue_daily`, `web_analytics`, and `report_export`.
+Each scenario stages a failure in the local demo stack.
+The demo keeps previous incidents, approvals, traces, and budget records.
+
+## Review an incident
+
+The dashboard has four tabs.
+
+| Tab | Contents |
+| --- | --- |
+| Awaiting triage | Incidents waiting for native retries or triage. |
+| Triaged | Completed decisions, policy outcomes, resolution work, and plans for review. |
+| Approved | Approved plans and recovery work in progress. |
+| Confirmed resolutions | Incidents with an observed recovery result. |
+
+Select an incident to inspect its task target, evidence, and agent assessments.
+Set the reviewer name in **Settings** before submitting a plan decision.
+Review the exact plan version before selecting **Approve and execute**.
+Use **Resolve again** to request another approach for an eligible unapproved plan.
+The confirmation accepts optional reviewer feedback.
+
+The reviewer name is an unverified audit label.
+The local application has no login or pipeline permission checks.
+
+## Inspect traces and records
+
+Open the `pipeline-triage` project in Phoenix.
+Use the incident ID shown on the dashboard to filter spans.
+
+```python
+attributes["incident.id"] == "YOUR_INCIDENT_ID"
+```
+
+The incident ID is also the Phoenix session ID.
+Model spans contain sanitized inputs, responses, token usage, and recorded cost.
+Tool spans contain evidence reads. Private model thinking is not exposed.
+
+The application stores its records in the `pipeline_app` PostgreSQL schema by default.
+Airflow keeps its own metadata tables.
+Use the incident API to inspect stored events, assessments, model calls, plans, and operations.
+
+## API
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /triage` | Assess a supplied event and return a structured decision. |
+| `POST /resolve` | Investigate a task and prepare a recovery plan. |
+| `POST /events` | Capture an Airflow callback for worker processing. |
+| `GET /incidents` | List incident summaries. |
+| `GET /incidents/{incident_id}` | Read an incident and its stored records. |
+| `GET /plans/{plan_id}` | Read a plan, approval, operations, and verification result. |
+| `POST /plans/{plan_id}/approve` | Approve the specified plan version and queue execution. |
+| `GET /budget` | Read the shared daily budget. |
+| `GET /ready` | Check application readiness. |
+
+Use [the API documentation](http://127.0.0.1:8000/docs) for request schemas and other plan actions.
+`POST /triage` does not start an Airflow run or automatically invoke resolution.
+`POST /resolve` prepares a plan. Human approval starts execution.
+`make curl-triage` sends a fixed sample event to the public API.
+
+## Tests and evaluation
+
+Run the Python suite against the local test database.
+
+```sh
+make test
+```
+
+Run the dashboard tests.
+
+```sh
+node --test tests/dashboard-core.test.mjs
+```
+
+Run the selected evaluation with a mocked model.
+
+```sh
+make eval
+```
+
+This evaluation checks nine API decisions and eight operational stages.
+The tests use isolated PostgreSQL schemas and external service substitutes.
+
+Run six checks with the real model and controlled sample evidence.
+
+```sh
+make demo-verify-six
+```
+
+These six checks do not run Airflow callbacks or execute recovery.
+They report the model action separately from the effective policy action.
+Read [the evaluation guide](evals/README.md) for coverage and result definitions.
+
+## Repository structure
+
+| Path | Responsibility |
+| --- | --- |
+| `app/agents/` | Agent definitions, prompts, context assembly, and bounded evidence tools. |
+| `app/workflows/` | Event processing, resolution planning, execution, and recovery checks. |
+| `app/domain/` | Data models and pipeline policy. |
+| `app/integrations/` | Airflow, catalog, history, and model provider access. |
+| `app/storage/` | Incidents, investigations, jobs, approvals, operations, and budget records. |
+| `app/observability/` | Trace export and credential removal. |
+| `app/static/` | Incident dashboard. |
+| `airflow/` | Local Airflow stack and pipeline definitions. |
+| `mock_data/` | Assignment catalog and sample history. |
+| `scripts/` | Local setup, demo commands, and evaluation. |
+| `tests/` | API, workflow, storage, model, and dashboard tests. |
+
+## Operations and troubleshooting
+
+| Command | Purpose |
+| --- | --- |
+| `make logs` | Read recent application and scheduler logs. |
+| `make compose-check` | Validate Compose configuration and show service states. |
+| `make stop` | Stop the stack and keep its volumes. |
+| `make help` | List the available commands. |
+
+A native retry status means that Airflow still controls the task's retry cycle.
+The agent can start after retry exhaustion.
+A stopped investigation includes its stop reason in the incident record.
+Free-provider HTTP 429 responses and timeouts can prevent an assessment.
+A provider response with multiple tool calls also stops the investigation under the current guard.
+
+The permitted executable repair changes `web_analytics_user_column` and reruns selected tasks.
+Other code repairs require manual work.
+Task recovery does not establish source completeness or external dashboard refresh.
+The demo conflict guard checks the latest 500 incidents.
+A recovered incident can retain a plan status of `executing`.
+Use its stored verification result to inspect the recovery outcome.
+
+Live acceptance for all six scenarios remains incomplete.
+The latest six model checks stopped on HTTP 429 responses.
+The accelerated retry path and updated Phoenix wait still need a new live callback check.

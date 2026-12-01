@@ -1,0 +1,22 @@
+# Include only runtime source and dependency files.
+**
+!pyproject.toml
+!uv.lock
+!app/
+!app/**
+!mock_data/
+!mock_data/**
+!airflow/
+!airflow/dags/
+!airflow/dags/**
+**/.env*
+**/.audit
+**/.git
+**/.agents
+**/.codex
+**/agent-transcripts
+**/.venv
+**/venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache

@@ -13,6 +13,7 @@ web_events schema; write_summary runs only once aggregation succeeds.
 from datetime import datetime, timedelta
 
 from airflow import DAG
+from pipeline_callbacks import capture_failure
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
@@ -67,6 +68,8 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     default_args={
+        "on_failure_callback": capture_failure,
+        "on_retry_callback": capture_failure,
         "retries": 3,
         "retry_delay": timedelta(minutes=5),
         "owner": "product-analytics",

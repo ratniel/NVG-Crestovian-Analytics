@@ -12,6 +12,7 @@ upload_to_portal still succeed (vacuously) and the DAG run status is 'success'.
 from datetime import datetime, timedelta
 
 from airflow import DAG
+from pipeline_callbacks import capture_degraded_output, capture_failure
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
@@ -66,6 +67,8 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     default_args={
+        "on_failure_callback": capture_failure,
+        "on_retry_callback": capture_failure,
         "retries": 1,
         "retry_delay": timedelta(minutes=5),
         "owner": "bi-platform",
@@ -97,6 +100,7 @@ BI team. **Do not retry after SLA has been missed** — the BI team will handle 
     upload = PythonOperator(
         task_id="upload_to_portal",
         python_callable=upload_to_portal,
+        on_success_callback=capture_degraded_output,
     )
 
     query >> fmt >> upload

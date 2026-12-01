@@ -12,6 +12,7 @@ store_market_prices run only once ingestion succeeds.
 from datetime import datetime, timedelta
 
 from airflow import DAG
+from pipeline_callbacks import capture_failure
 from airflow.operators.python import PythonOperator
 
 
@@ -46,6 +47,8 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     default_args={
+        "on_failure_callback": capture_failure,
+        "on_retry_callback": capture_failure,
         "retries": 2,
         "retry_delay": timedelta(minutes=5),
         "owner": "market-data",

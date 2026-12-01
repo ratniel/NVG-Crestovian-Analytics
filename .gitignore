@@ -5,3 +5,16 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 dist/
+/.audit/
+
+# Keep local chat snapshots out of commits.
+/agent-transcripts/
+
+# Keep removed planning and agent documents out of future commits.
+/RESOLVE_AGENT.md
+/TRIAGE_AGENT.md
+/AGENTS.md
+/REQUIREMENTS.md
+/docs/
+/research/
+/wayfinder/

@@ -12,6 +12,8 @@ on a checksum mismatch; aggregate_revenue runs only once validation succeeds.
 from datetime import datetime, timedelta
 
 from airflow import DAG
+from airflow.exceptions import AirflowFailException
+from pipeline_callbacks import capture_failure
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
@@ -31,7 +33,7 @@ def validate_checksums(**context):
     )
 
     if rows and rows[0][0] == "data_corruption":
-        raise Exception(
+        raise AirflowFailException(
             "DATA_CORRUPTION: Checksum validation failed on stripe_transactions_staging. "
             "Expected SHA-256: a3f9b2c1d4e5f678..., Got: 00000000deadbeef... "
             "Source data integrity cannot be guaranteed. "
@@ -59,6 +61,8 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     default_args={
+        "on_failure_callback": capture_failure,
+        "on_retry_callback": capture_failure,
         "retries": 3,
         "retry_delay": timedelta(minutes=10),
         "owner": "data-platform",
