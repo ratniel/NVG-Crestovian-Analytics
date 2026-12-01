@@ -296,3 +296,20 @@ def test_task_definitions_reject_invalid_retry_counts(retries):
     backend = adapter(lambda request: httpx.Response(200, json={"tasks": [{"task_id": "aggregate_metrics", "retries": retries, "downstream_task_ids": []}], "total_entries": 1}))
     with pytest.raises(AirflowEvidenceError):
         backend.task_definitions(target())
+
+
+@pytest.mark.asyncio
+async def test_model_task_state_excludes_operator_configuration_but_keeps_retry_policy():
+    backend = adapter(lambda request: httpx.Response(200, json={}))
+    from app.domain.models import TaskSnapshot
+    backend.snapshot = lambda selected: TaskSnapshot(target=selected, state="failed", native_retry_pending=False)
+    backend.task_instances = lambda selected: [{"target": selected.model_dump(mode="json"), "state": "failed", "max_tries": 3}]
+    backend.run_state = lambda selected: {"dag_id": selected.dag_id, "dag_run_id": selected.run_id, "state": "failed", "conf": {"large": "x" * 10000}}
+    backend.task_definitions = lambda selected: [{"task_id": selected.task_id, "retries": 3, "retry_delay": {"seconds": 300}, "downstream_task_ids": [], "params": {"large": "x" * 10000}, "ui_color": "blue"}]
+    result = await backend.inspect("task_state", target())
+    data = result["data"]
+    assert "conf" not in data["run"]
+    assert "params" not in data["task_definitions"][0]
+    assert data["task_definitions"][0]["retries"] == 3
+    assert data["task_definitions"][0]["retry_delay"] == {"seconds": 300}
+    assert data["snapshot"]["target"]["observed_try_number"] == 4

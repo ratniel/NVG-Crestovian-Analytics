@@ -151,7 +151,7 @@ class AgentSession:
             for call in message.get('tool_calls', []):
                 if call.get('id') in self.signatures:
                     call['extra_content'] = self.signatures[call['id']]
-        encoded = json.dumps(body, ensure_ascii=False).encode()
+        encoded = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
         if len(encoded) > self.settings.max_input_bytes:
             raise BudgetExceeded('The bounded model context is exhausted')
         input_price, output_price, price_source = self.settings.prices()

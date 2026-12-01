@@ -315,9 +315,30 @@ class AirflowAdapter:
             result['segments'].append(segment)
         return result
 
+    def model_task_state(self, target):
+        """Keep execution facts while excluding operator and run configuration."""
+        snapshot = self.snapshot(target).model_dump(mode='json')
+        instances = self.task_instances(target)
+        run = self.run_state(target)
+        definitions = self.task_definitions(target)
+        task_fields = {'task_id', 'retries', 'retry_delay', 'retry_exponential_backoff', 'max_retry_delay', 'trigger_rule', 'downstream_task_ids', 'execution_timeout', 'is_mapped', 'operator_name'}
+        run_fields = {'dag_id', 'dag_run_id', 'state', 'logical_date', 'execution_date', 'data_interval_start', 'data_interval_end', 'start_date', 'end_date', 'run_type'}
+        omitted_task_fields = set()
+        tasks = []
+        for definition in definitions:
+            omitted_task_fields.update(set(definition) - task_fields)
+            tasks.append({key: value for key, value in definition.items() if key in task_fields})
+        return {
+            'snapshot': snapshot,
+            'task_instances': instances,
+            'run': {key: value for key, value in run.items() if key in run_fields},
+            'task_definitions': tasks,
+            'omitted_fields': {'task_definitions': sorted(omitted_task_fields), 'run': sorted(set(run) - run_fields)},
+        }
+
     async def inspect(self, kind, target, *, as_of=None, options=None):
         import asyncio
-        readers = {'logs': lambda: self.log_segments(target, options), 'task_state': lambda: {'snapshot': self.snapshot(target).model_dump(mode='json'), 'task_instances': self.task_instances(target), 'run': self.run_state(target), 'task_definitions': self.task_definitions(target)}, 'configuration': self.variable, 'schema': self.schema_columns}
+        readers = {'logs': lambda: self.log_segments(target, options), 'task_state': lambda: self.model_task_state(target), 'configuration': self.variable, 'schema': self.schema_columns}
         if kind not in readers:
             raise AirflowEvidenceError('Unknown evidence kind')
         try:
