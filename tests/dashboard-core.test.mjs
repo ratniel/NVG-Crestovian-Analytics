@@ -80,13 +80,13 @@ test("new arrivals do not replace a selected incident during polling", () => {
   assert.equal(selectedIncidentId(null, incidents, "unapproved"), "newest");
 });
 
-test("selection moves when its incident leaves the active tab", () => {
+test("polling preserves selection when its incident leaves the active tab", () => {
   const incidents = [
     incident("new-review", "needs_review", "2026-12-01T10:12:00Z"),
     incident("selected-resolved", "resolved", "2026-12-01T10:10:00Z"),
   ];
 
-  assert.equal(selectedIncidentId("selected-resolved", incidents, "unapproved"), "new-review");
+  assert.equal(selectedIncidentId("selected-resolved", incidents, "unapproved"), "selected-resolved");
 });
 
 test("plan controls require the latest valid executable plan and a reviewer", () => {
@@ -126,4 +126,13 @@ test("summary and detail use the same pipeline name for sample events", () => {
   assert.equal(incidentPipelineName({incident_id: "uuid", events: [{pipeline_id: "pl_crm_sync"}]}), "pl_crm_sync");
   assert.equal(incidentPipelineName({target: {dag_id: "web_analytics"}}), "web_analytics");
   assert.equal(filterIncidents([{incident_id: "uuid", status: "assessed", latest_event: {pipeline_id: "pl_crm_sync"}}], "unapproved", "pl_crm_sync").length, 1);
+});
+
+
+test("polling preserves selected identity through every recovery state", () => {
+  for (const status of ["pending_approval", "approved", "executing", "verifying", "resolved", "escalated"]) {
+    const items = [incident("newest", "queued", "2026-12-01T10:15:00Z"), incident("chosen", status, "2026-12-01T10:00:00Z")];
+    assert.equal(selectedIncidentId("chosen", items, "unapproved"), "chosen", status);
+  }
+  assert.equal(selectedIncidentId("removed", [incident("newest", "queued", "2026-12-01T10:15:00Z")], "unapproved"), "newest");
 });

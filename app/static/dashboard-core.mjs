@@ -76,9 +76,8 @@ export function filterIncidents(incidents, tab, search = "") {
 
 export function selectedIncidentId(currentId, incidents, tab, search = "") {
   const selected = incidents.find((incident) => incident.incident_id === currentId);
-  if (selected && incidentTab(selected) === "outcomes") return currentId;
+  if (selected) return currentId;
   const visible = filterIncidents(incidents, tab, search);
-  if (currentId && visible.some((incident) => incident.incident_id === currentId)) return currentId;
   return visible[0]?.incident_id ?? null;
 }
 
