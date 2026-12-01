@@ -352,8 +352,10 @@ function renderUsage(incident) {
     for (const agent of ["triage", "resolve"]) {
       const usage = incident.agent_usage?.[agent];
       if (usage) {
-        const maximum = agent === "triage" ? 3 : 5;
-        usageRows.push([`${label(agent)} requests / ${maximum}`, usage.model_requests ?? "Unknown"], [`${label(agent)} tools`, usage.tool_calls ?? "Unknown"]);
+        const investigations = usage.investigation_count ?? "Unknown";
+        const requests = usage.model_requests == null ? "Unknown" : `${usage.model_requests} / ${usage.model_request_limit ?? "Unknown"}`;
+        const reads = usage.tool_calls == null ? "Unknown" : `${usage.tool_calls} / ${usage.tool_call_limit ?? "Unknown"}`;
+        usageRows.push([`${label(agent)} requests across ${investigations} investigations`, requests], [`${label(agent)} evidence reads across ${investigations} investigations`, reads]);
         if (Number.isInteger(usage.tool_calls)) toolCalls += usage.tool_calls;
         else toolsKnown = false;
       }

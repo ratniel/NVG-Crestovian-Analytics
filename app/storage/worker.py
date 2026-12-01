@@ -4,7 +4,13 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from app.config import DAILY_MODEL_BUDGET_USD, RESOLUTION_READ_LIMIT, RESOLUTION_REQUEST_LIMIT
+from app.config import (
+    DAILY_MODEL_BUDGET_USD,
+    RESOLUTION_READ_LIMIT,
+    RESOLUTION_REQUEST_LIMIT,
+    TRIAGE_READ_LIMIT,
+    TRIAGE_REQUEST_LIMIT,
+)
 from app.domain.models import AttemptRecord, PipelineEvent, RecoveryPlan, TaskSnapshot
 from app.domain.policy import event_route, get_policy
 from app.observability.redaction import redact
@@ -183,17 +189,6 @@ class Worker:
                    ORDER BY p.incident_id, latest.activity_id DESC NULLS LAST, p.version DESC, p.plan_id''',
                 (incident_ids,),
             ).fetchall()
-            limits = connection.execute(
-                'SELECT incident_id, agent, model_requests, tool_calls FROM agent_limits WHERE incident_id = ANY(%s)',
-                (incident_ids,),
-            ).fetchall()
-            calls = connection.execute(
-                '''SELECT incident_id, agent, count(*) AS count, sum(maximum_cost) AS reserved_cost,
-                          sum(actual_cost) AS actual_cost FROM model_calls
-                   WHERE incident_id = ANY(%s) GROUP BY incident_id, agent''',
-                (incident_ids,),
-            ).fetchall()
-
             latest_event = {row['incident_id']: row['document'] for row in events}
             latest_activity = {row['incident_id']: row['document'] for row in activities}
             selected_plan = {}
@@ -202,29 +197,7 @@ class Worker:
                 plan['status'] = row['status']
                 plan['assessment_id'] = row['assessment_id']
                 selected_plan[row['incident_id']] = plan
-            usage = {
-                incident_id: {
-                    agent: {
-                        'model_requests': 0,
-                        'tool_calls': 0,
-                        'model_calls': 0,
-                        'reserved_cost': 0.0,
-                        'actual_cost': 0.0,
-                    }
-                    for agent in ('triage', 'resolve')
-                }
-                for incident_id in incident_ids
-            }
-            for row in limits:
-                usage[row['incident_id']][row['agent']].update(
-                    model_requests=row['model_requests'], tool_calls=row['tool_calls']
-                )
-            for row in calls:
-                usage[row['incident_id']][row['agent']].update(
-                    model_calls=row['count'],
-                    reserved_cost=float(row['reserved_cost'] or 0),
-                    actual_cost=float(row['actual_cost'] or 0),
-                )
+            usage = self.agent_usage_by_incident(incident_ids, connection=connection)
             summaries = []
             for row in incidents:
                 incident_id = row['incident_id']
@@ -240,6 +213,96 @@ class Worker:
                 )
                 summaries.append(summary)
             return summaries
+
+    def agent_usage_by_incident(self, incident_ids, *, connection=None):
+        """Aggregate request, read, and cost totals across each incident's investigations."""
+        incident_ids = list(dict.fromkeys(incident_ids))
+        if not incident_ids:
+            return {}
+        if connection is None:
+            with self.store.transaction() as selected_connection:
+                return self.agent_usage_by_incident(incident_ids, connection=selected_connection)
+
+        rows = connection.execute(
+            '''WITH selected_investigations AS (
+                   SELECT investigation_id, incident_id, agent
+                   FROM investigations WHERE incident_id = ANY(%s)
+               ), request_counts AS (
+                   SELECT requests.investigation_id, count(*) AS count
+                   FROM investigation_model_requests AS requests
+                   JOIN selected_investigations AS investigations USING (investigation_id)
+                   GROUP BY requests.investigation_id
+               ), read_counts AS (
+                   SELECT reads.investigation_id, count(*) AS count
+                   FROM investigation_evidence_reads AS reads
+                   JOIN selected_investigations AS investigations USING (investigation_id)
+                   GROUP BY reads.investigation_id
+               ), investigation_usage AS (
+                   SELECT investigations.incident_id, investigations.agent,
+                          count(*) AS investigation_count,
+                          sum(coalesce(request_counts.count, 0)) AS model_requests,
+                          sum(coalesce(read_counts.count, 0)) AS tool_calls
+                   FROM selected_investigations AS investigations
+                   LEFT JOIN request_counts USING (investigation_id)
+                   LEFT JOIN read_counts USING (investigation_id)
+                   GROUP BY investigations.incident_id, investigations.agent
+               ), call_usage AS (
+                   SELECT incident_id, agent, count(*) AS model_calls,
+                          count(*) FILTER (WHERE investigation_id IS NULL) AS unlinked_calls,
+                          sum(maximum_cost) AS reserved_cost,
+                          CASE WHEN bool_and(actual_cost IS NOT NULL) THEN sum(actual_cost) END AS actual_cost,
+                          bool_and(actual_cost IS NOT NULL) AS actual_cost_known
+                   FROM model_calls WHERE incident_id = ANY(%s)
+                   GROUP BY incident_id, agent
+               )
+               SELECT coalesce(investigation_usage.incident_id, call_usage.incident_id) AS incident_id,
+                      coalesce(investigation_usage.agent, call_usage.agent) AS agent,
+                      coalesce(investigation_usage.investigation_count, 0) AS investigation_count,
+                      coalesce(investigation_usage.model_requests, 0) AS model_requests,
+                      coalesce(investigation_usage.tool_calls, 0) AS tool_calls,
+                      coalesce(call_usage.model_calls, 0) AS model_calls,
+                      coalesce(call_usage.unlinked_calls, 0) AS unlinked_calls,
+                      coalesce(call_usage.reserved_cost, 0) AS reserved_cost,
+                      CASE WHEN call_usage.model_calls IS NULL THEN 0 ELSE call_usage.actual_cost END AS actual_cost,
+                      coalesce(call_usage.actual_cost_known, TRUE) AS actual_cost_known
+               FROM investigation_usage FULL OUTER JOIN call_usage
+                 USING (incident_id, agent)''',
+            (incident_ids, incident_ids),
+        ).fetchall()
+        usage = {
+            incident_id: {
+                agent: {
+                    'investigation_count': 0,
+                    'model_requests': 0,
+                    'model_request_limit': 0,
+                    'tool_calls': 0,
+                    'tool_call_limit': 0,
+                    'model_calls': 0,
+                    'reserved_cost': 0.0,
+                    'actual_cost': 0.0,
+                    'actual_cost_known': True,
+                }
+                for agent in ('triage', 'resolve')
+            }
+            for incident_id in incident_ids
+        }
+        request_limits = {'triage': TRIAGE_REQUEST_LIMIT, 'resolve': RESOLUTION_REQUEST_LIMIT}
+        tool_limits = {'triage': TRIAGE_READ_LIMIT, 'resolve': RESOLUTION_READ_LIMIT}
+        for row in rows:
+            agent_usage = usage[row['incident_id']][row['agent']]
+            investigations = row['investigation_count']
+            agent_usage.update(
+                investigation_count=investigations,
+                model_requests=None if row['unlinked_calls'] else row['model_requests'],
+                model_request_limit=None if row['unlinked_calls'] else investigations * request_limits[row['agent']],
+                tool_calls=None if row['unlinked_calls'] else row['tool_calls'],
+                tool_call_limit=None if row['unlinked_calls'] else investigations * tool_limits[row['agent']],
+                model_calls=row['model_calls'],
+                reserved_cost=float(row['reserved_cost']),
+                actual_cost=None if row['actual_cost'] is None else float(row['actual_cost']),
+                actual_cost_known=row['actual_cost_known'],
+            )
+        return usage
 
     def record_activity(self, incident_id, document):
         with self.store.transaction() as connection:

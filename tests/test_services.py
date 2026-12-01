@@ -1,9 +1,20 @@
 """HTTP and worker checks with PostgreSQL and external boundary substitutes."""
+from decimal import Decimal
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
 from tests.test_worker import event, worker
+
+
+def offline_model_settings(ModelSettings):
+    return ModelSettings(
+        api_key='sample-key',
+        input_price=Decimal('1'),
+        output_price=Decimal('1'),
+        price_source='test fixture',
+    )
 
 
 @pytest.mark.parametrize('event_status', ['failed', 'degraded'])
@@ -12,7 +23,7 @@ def test_public_triage_persists_assessment_without_background_job(worker, event_
     import httpx
     from app.agent_runtime import AgentRunner, ModelSettings
     from tests.test_agents import completion
-    failure = event(status=event_status, pipeline_id='unknown')
+    failure = event(status=event_status, pipeline_id='unknown', target=None)
     requests = []
     def provider(request):
         body = json.loads(request.content)
@@ -21,10 +32,10 @@ def test_public_triage_persists_assessment_without_background_job(worker, event_
             return completion(body, [('read_evidence', {'kind': 'catalog'})])
         evidence = json.loads(body['messages'][-1]['content'])
         return completion(body, [('record_assessment', {'action': 'retry', 'reasoning': 'The catalog entry is missing.', 'confidence': 'low', 'evidence_refs': [evidence['reference']], 'missing_evidence': [evidence['reference']]})])
-    runner = AgentRunner(worker, transport=httpx.MockTransport(provider), settings=ModelSettings(api_key='sample-key'))
+    runner = AgentRunner(worker, transport=httpx.MockTransport(provider), settings=offline_model_settings(ModelSettings))
     with TestClient(create_app(worker=worker, runner=runner)) as client:
         response = client.post('/triage', json=failure.model_dump(mode='json'))
-        assert response.status_code == 200
+        assert response.status_code == 200, response.text
         decision = response.json()
         assert decision['action'] == 'escalate'
         incident = client.get('/incidents/' + decision['incident_id']).json()
@@ -39,10 +50,13 @@ def test_public_triage_persists_assessment_without_background_job(worker, event_
         assert client.get('/ready').status_code == 200
         assert client.get('/budget').json()['limit'] == 3.0
         assert client.get('/incidents').status_code == 200
-        summaries = client.get('/incident-summaries').json()
+        summaries = client.get('/incidents').json()
         assert summaries[0]['incident_id'] == decision['incident_id']
         assert 'selected_plan' in summaries[0]
-        assert 'agent_usage' in summaries[0]
+        assert summaries[0]['agent_usage']['triage']['model_requests'] == 2
+        assert summaries[0]['agent_usage']['triage']['tool_calls'] == 1
+        assert summaries[0]['agent_usage']['triage']['model_request_limit'] == 3
+        assert summaries[0]['agent_usage']['triage']['tool_call_limit'] == 2
         assert 'events' not in summaries[0]
         assert 'activity' not in summaries[0]
         assert 'model_calls' not in summaries[0]
@@ -52,7 +66,8 @@ def test_public_triage_persists_assessment_without_background_job(worker, event_
     assert {span.name for span in spans} == {'triage.investigation', 'evidence.catalog', 'model.request'}
     agent_span = next(span for span in spans if span.name == 'triage.investigation')
     assert agent_span.parent is None
-    assert json.loads(agent_span.attributes['input.value'])['event_id'] == failure.event_id
+    agent_input = json.loads(agent_span.attributes['input.value'])
+    assert agent_input['original_observation']['event_id'] == failure.event_id
     for span in spans:
         assert span.attributes['session.id'] == decision['incident_id']
         assert span.attributes['openinference.span.kind'] in {'AGENT', 'TOOL', 'LLM'}
@@ -84,7 +99,10 @@ def test_saved_and_rejected_plan_cannot_execute_and_approval_queues_once(worker)
         assert repeated.json() == approval.json()
         assert repeated.json()['approval']['reviewer_name'] == 'Alex'
         assert client.post('/plans/plan_1/reject', json={'version': 2}).status_code == 409
-        assert client.get('/plans/plan_1?version=2').json() == approval.json()
+        stored = client.get('/plans/plan_1?version=2').json()
+        assert stored['plan'] == approval.json()['plan']
+        assert stored['approval'] == approval.json()['approval']
+        assert stored['assessment_id'] is None
         job = worker.claim_job('executor')
         assert job['document'] == {'plan_id': 'plan_1', 'version': 2}
         assert worker.claim_job('other') is None
@@ -105,7 +123,7 @@ def test_public_resolution_forwards_to_private_agent_and_stores_exact_plan(worke
         if not results:
             return completion(body, [('read_evidence', {'kind': 'configuration'})])
         return completion(body, [('record_assessment', {'action': 'retry', 'reasoning': 'The confirmed setting repair permits this recovery.', 'confidence': 'high', 'evidence_refs': [results[-1]['reference']], 'missing_evidence': []})])
-    runner = AgentRunner(worker, backend, transport=httpx.MockTransport(provider), settings=ModelSettings(api_key='sample-key'))
+    runner = AgentRunner(worker, backend, transport=httpx.MockTransport(provider), settings=offline_model_settings(ModelSettings))
     with TestClient(create_resolver(worker=worker, adapter=backend, runner=runner)) as private:
         def forward(request):
             assert str(request.url) == 'http://127.0.0.1:8001/resolve'
@@ -126,6 +144,7 @@ def test_public_resolution_forwards_to_private_agent_and_stores_exact_plan(worke
             incident = public.get('/incidents/' + decision['incident_id']).json()
             assert incident['model_calls'][0]['usage']['total_tokens'] == 120
             assert incident['agent_usage']['resolve']['model_requests'] == 2
+            assert incident['agent_usage']['resolve']['tool_calls'] == 1
             assert worker.claim_job('worker') is None
             assert all(write['dry_run'] is True for write in writes)
             mismatch = public.post('/resolve', json={'dag_id': 'web_analytics', 'task_id': 'aggregate_metrics', 'target': target(run_id='other').model_dump(), 'incident_id': decision['incident_id']})
@@ -170,7 +189,7 @@ def test_callback_worker_uses_http_background_handoff_with_live_history(worker, 
         if not results:
             return completion(body, [('read_evidence', {'kind': 'configuration'})])
         return completion(body, [('record_assessment', {'action': 'retry', 'reasoning': 'The setting repair matches the current schema.', 'confidence': 'high', 'evidence_refs': [results[-1]['reference']], 'missing_evidence': []})])
-    resolver_runner = AgentRunner(worker, backend, transport=httpx.MockTransport(resolve_provider), settings=ModelSettings(api_key='sample-key'))
+    resolver_runner = AgentRunner(worker, backend, transport=httpx.MockTransport(resolve_provider), settings=offline_model_settings(ModelSettings))
     with TestClient(create_resolver(worker=worker, adapter=backend, runner=resolver_runner), client=('127.0.0.1', 1234)) as resolver:
         def resolve_http(request):
             response = resolver.post(request.url.path, json=json.loads(request.content))
@@ -187,7 +206,7 @@ def test_callback_worker_uses_http_background_handoff_with_live_history(worker, 
             assert history['source'] == 'airflow:dag_run_history'
             assert [run['run_id'] for run in history['data']] == ['recent-success']
             return completion(body, [('record_assessment', {'action': 'retry', 'reasoning': 'A schema setting repair has a stored plan.', 'confidence': 'high', 'evidence_refs': [result['reference'] for result in results], 'missing_evidence': [], 'investigation_question': 'Does the configured user column match public.web_events?'})])
-        runner = AgentRunner(worker, backend, transport=httpx.MockTransport(triage_provider), settings=ModelSettings(api_key='sample-key'))
+        runner = AgentRunner(worker, backend, transport=httpx.MockTransport(triage_provider), settings=offline_model_settings(ModelSettings))
         with TestClient(create_app(worker=worker, adapter=backend, runner=runner), client=('127.0.0.1', 1234)) as public:
             failure = event(target=target(), pipeline_id='pl_web_analytics', timestamp=datetime(2026, 11, 30, 1, tzinfo=timezone.utc), error_message='UndefinedColumn: user_uuid')
             captured = public.post('/events', json=failure.model_dump(mode='json'))
@@ -196,6 +215,7 @@ def test_callback_worker_uses_http_background_handoff_with_live_history(worker, 
             def investigate_http(request):
                 assert str(request.url) == 'http://127.0.0.1:8000/internal/incidents/' + incident_id + '/investigate'
                 response = public.post(request.url.path)
+                assert response.status_code == 200, response.text
                 return httpx.Response(response.status_code, json=response.json())
             investigator = HTTPInvestigator(transport=httpx.MockTransport(investigate_http))
             resolver_client = HTTPResolver(transport=httpx.MockTransport(resolve_http))
@@ -203,6 +223,7 @@ def test_callback_worker_uses_http_background_handoff_with_live_history(worker, 
             result = processor.run_once('single-worker')
             assert result['incident_id'] == incident_id
             incident = public.get('/incidents/' + incident_id).json()
+            assert incident.get('triage'), {'incident': incident, 'worker_result': result}
             assert incident['triage']['action'] == 'retry', incident['triage']
             assert incident['status'] == 'resolving'
             assert incident['plans'] == []
@@ -225,7 +246,7 @@ def test_stopped_resolution_does_not_create_a_diagnostic_plan(worker):
     from tests.test_airflow import target, web_backend
     backend, writes = web_backend()
     transport = httpx.MockTransport(lambda request: httpx.Response(503, json={'error': {'message': 'Unavailable'}}))
-    runner = AgentRunner(worker, backend, transport=transport, settings=ModelSettings(api_key='sample-key'))
+    runner = AgentRunner(worker, backend, transport=transport, settings=offline_model_settings(ModelSettings))
     with TestClient(create_resolver(worker=worker, adapter=backend, runner=runner)) as client:
         response = client.post('/resolve', json={'dag_id': 'web_analytics', 'task_id': 'aggregate_metrics', 'target': target().model_dump()})
         assert response.status_code == 200
@@ -244,5 +265,5 @@ def test_stopped_resolution_does_not_create_a_diagnostic_plan(worker):
             assert public.get('/incidents/' + decision['incident_id']).json()['plans'] == []
             incident = public.get('/incidents/' + decision['incident_id']).json()
             assert not any(item['kind'] == 'saved' for item in incident['activity'])
-            assert public.post('/plans/' + decision['plan_id'] + '/approve', json={'version': 1, 'reviewer_name': 'Alex'}).status_code == 409
+            assert decision['plan_id'] is None
             assert worker.claim_job('executor') is None
