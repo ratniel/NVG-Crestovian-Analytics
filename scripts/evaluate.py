@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 POLICY_IDS = {'D06', 'D07', 'D09', 'D16', 'D19', 'D20', 'E01', 'E02', 'E05'}
 MODEL_IDS = {'D01', 'E12'}
 STAGE_TESTS = {
-    'tests/test_agents.py::test_batch_reads_fit_final_decision_budget_and_persist_bounded_evidence': 'evidence',
+    'tests/test_agents.py::test_evidence_reads_fit_final_decision_budget_and_persist_bounded_evidence': 'evidence',
     'tests/test_services.py::test_saved_and_rejected_plan_cannot_execute_and_approval_queues_once': 'plan_awaiting_approval',
     'tests/test_services.py::test_public_resolution_forwards_to_private_agent_and_stores_exact_plan': 'plan_awaiting_approval',
     'tests/test_recovery.py::test_executor_requires_stored_approval_before_any_write': 'plan_awaiting_approval',

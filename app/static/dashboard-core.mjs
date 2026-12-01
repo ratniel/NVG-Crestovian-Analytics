@@ -40,12 +40,14 @@ export function incidentTab(incident) {
   const planStatus = latestPlan?.status;
 
   if (status === "resolved") return "confirmed";
+  if (approvedStatuses.has(status) || approvedStatuses.has(planStatus)) return "approved";
+  if (["pending_approval", "saved", "needs_review"].includes(planStatus)
+    || ["pending_approval", "resolving", "investigating"].includes(status)) return "unapproved";
   if (
     outcomeStatuses.has(status)
     || ["escalate", "skip"].includes(triageAction)
     || outcomeStatuses.has(planStatus)
   ) return "outcomes";
-  if (approvedStatuses.has(status) || approvedStatuses.has(planStatus)) return "approved";
   if (unapprovedStatuses.has(status) || ["pending_approval", "saved", "needs_review"].includes(planStatus)) {
     return "unapproved";
   }

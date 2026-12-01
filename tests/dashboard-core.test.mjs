@@ -106,3 +106,10 @@ test("plan controls require the latest valid executable plan and a reviewer", ()
   assert.equal(reviewActions(plan, false, "Reviewer").approve, false);
   assert.equal(reviewActions({ ...plan, executable: false }, true, "Reviewer").approve, false);
 });
+
+
+test("a resolution plan takes precedence over an earlier triage escalation", () => {
+  const item = {status: "pending_approval", triage: {action: "escalate"}, selected_plan: {status: "pending_approval"}};
+  assert.equal(incidentTab(item), "unapproved");
+  assert.equal(incidentTab({...item, status: "executing", selected_plan: {status: "executing"}}), "approved");
+});
