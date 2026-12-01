@@ -123,10 +123,10 @@ A compromised private-network peer can trigger model work and read an assessment
 The user deferred authentication for this local proof of concept.
 Keep this service on a trusted local network.
 
-Luna 4 also copied two screenshots to the source worktree's untracked `docs/submission/screenshots/` directory.
-The earlier contents of that untracked directory are unknown.
-I did not remove or change those files.
-The source checkout therefore has this screenshot exception.
+Luna 4 copied two screenshots to the source worktree's untracked `docs/submission/screenshots/` directory.
+The user confirmed that these screenshots must stay in the source checkout.
+The user may add them to the assignment `README.md` after the implementation is confirmed to work.
+No screenshot or submission text is in the integration branch.
 No source code, `SUBMISSION.md`, or assignment `README.md` changed.
 
 The user has not approved live demonstration work.
