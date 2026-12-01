@@ -251,3 +251,15 @@ def test_log_read_stops_oversized_download_at_adapter_boundary():
     with pytest.raises(AirflowEvidenceError):
         backend.read_logs(target())
     assert sum(downloaded) <= 73728
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["configuration", "schema"])
+async def test_web_evidence_cannot_be_read_for_an_unrelated_pipeline(kind):
+    reads = []
+    backend = adapter(lambda request: reads.append(str(request.url)) or httpx.Response(200, json={}))
+    backend.schema_columns = lambda: reads.append("schema") or {}
+    result = await backend.inspect(kind, target(dag_id="crm_sync", task_id="extract_from_salesforce"))
+    assert result["available"] is False
+    assert reads == []
+    assert "not permitted" in result["missing_evidence"][0]

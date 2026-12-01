@@ -307,6 +307,9 @@ class AirflowAdapter:
         if kind not in readers:
             raise AirflowEvidenceError('Unknown evidence kind')
         try:
+            self._check_target(target)
+            if kind in {'configuration', 'schema'} and target.dag_id != 'web_analytics':
+                raise AirflowEvidenceError('Web analytics evidence is not permitted for this pipeline')
             data = await asyncio.to_thread(readers[kind])
             return {'source': 'airflow:' + kind, 'observed_at': now_utc().isoformat(), 'data': data, 'available': True}
         except AirflowEvidenceError as error:
