@@ -63,7 +63,7 @@ async def test_unpriced_destination_or_unknown_price_stops_before_transmission(w
     event = PipelineEvent(event_id='runtime-denied', pipeline_id='pl_crm_sync', pipeline_type='batch_etl', timestamp=datetime.now(timezone.utc), status='failed')
     incident_id = worker.intake_event(event)['incident_id']
     decision = await AgentRunner(worker, settings=settings).triage(event, incident_id)
-    assert reason in decision.reasoning
+    assert reason in decision.stop_reason.lower()
     assert decision.action == 'escalate'
     assert requests == []
     assert worker.model_calls(incident_id, 'triage') == []
