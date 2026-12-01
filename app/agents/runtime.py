@@ -439,7 +439,17 @@ class AgentRunner:
         catalog = catalog_entry(event.pipeline_id)
         history = await history_evidence(event, self.backend)
         fresh_state = None
+        configuration = {}
         initial_evidence = []
+        if session.agent == 'resolve' and event.target is not None and event.target.dag_id == 'web_analytics' and self.backend is not None:
+            try:
+                setting = await self.backend.inspect('configuration', event.target, as_of=event.timestamp, options={})
+                if setting.get('available'):
+                    configuration = setting.get('data')
+                else:
+                    configuration = {'web_analytics_user_column': {'available': False, 'error': 'The configuration read failed.'}}
+            except Exception:
+                configuration = {'web_analytics_user_column': {'available': False, 'error': 'The configuration read failed.'}}
         if event.target is not None and self.backend is not None:
             try:
                 fresh_state = await self.backend.inspect(
@@ -492,6 +502,7 @@ class AgentRunner:
             attempt_history=None if event.attempt_history is None else [attempt.model_dump(mode='json') for attempt in event.attempt_history],
             prior_run_history=history_data,
             fresh_state=fresh_state,
+            configuration=configuration,
             remaining_requests=session.request_limit,
             evidence=initial_evidence,
             investigation_question=event.metadata.get('question') if session.agent == 'resolve' and event.metadata else None,
@@ -652,14 +663,29 @@ class AgentRunner:
         if 'pipeline_type' in request.model_fields_set and request.pipeline_type != catalog['type']:
             raise ValueError('The pipeline type does not match the DAG catalog')
         request = request.model_copy(update={'pipeline_type': catalog['type'], 'pipeline_id': pipeline_id})
+        from app.workflows.events import AirflowWorker
+
+        incident = await asyncio.to_thread(self.worker.get_incident, incident_id)
+        original = None
+        if incident.get('events'):
+            original = AirflowWorker(self.worker, None).incident_event(incident)
+            if original.target is None or original.target.task_key() != target.task_key():
+                raise ValueError('The captured failure does not match the resolution target')
+        attempts = request.attempt_history
+        if attempts is None and original is not None:
+            attempts = original.attempt_history
         event = PipelineEvent(
             event_id='resolve:' + incident_id,
             pipeline_id=pipeline_id,
             pipeline_type=request.pipeline_type,
-            timestamp=datetime.now(timezone.utc),
-            status='failed',
+            timestamp=original.timestamp if original else datetime.now(timezone.utc),
+            status=original.status if original else 'failed',
+            error_code=original.error_code if original else None,
+            error_message=original.error_message if original else None,
+            rows_processed=original.rows_processed if original else None,
+            rows_expected=original.rows_expected if original else None,
             target=target,
-            attempt_history=request.attempt_history,
+            attempt_history=attempts,
             metadata={
                 'question': request.question,
                 'gathered_facts': [
