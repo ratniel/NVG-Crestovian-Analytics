@@ -60,6 +60,7 @@ class AgentSession:
             request_id=request_id,
         )
         self.evidence = {}
+        self.initial_state = {}
         self.final = None
         self.signatures = {}
         self.pending_spans = {}
@@ -132,7 +133,13 @@ class AgentSession:
             return self.clean(message)
         # Clean JSON values before encoding so credentials cannot change field names.
         cleaned = self.clean({key: value for key, value in message.items() if key != 'content'})
-        cleaned['content'] = json.dumps(self.clean(document), ensure_ascii=False)
+        if message.get('role') == 'tool' and document.get('source') == 'airflow:task_state' and isinstance(document.get('data'), dict):
+            baseline = getattr(self, 'initial_state', {})
+            document['data'] = {
+                key: {'same_as': 'context:fresh_state.data.' + key} if key in baseline and value == baseline[key] else value
+                for key, value in document['data'].items()
+            }
+        cleaned['content'] = json.dumps(self.clean(document), ensure_ascii=False, separators=(',', ':'))
         return cleaned
 
     async def before_request(self, request):
@@ -367,6 +374,7 @@ class AgentRunner:
             evidence_tools = EvidenceTools(session)
             tools = evidence_tools.function_tools()
             context_document = context.model_dump(mode='json')
+            session.initial_state = (context_document.get('fresh_state') or {}).get('data', {})
             context_document['remaining_evidence_reads'] = session.read_limit
             async with httpx.AsyncClient(transport=self.transport, event_hooks={'request': [session.before_request], 'response': [session.after_response]}, timeout=min(45, remaining), follow_redirects=False) as client:
                 with observation(agent + '.investigation', 'AGENT', incident_id, agent, context_document, session.secrets, investigation_id=session.identity.investigation_id) as span:

@@ -85,3 +85,17 @@ async def test_free_router_records_the_model_that_served_the_request(span_export
     span = next(span for span in span_exporter.get_finished_spans() if span.name == "model.request")
     assert span.attributes["llm.model_name"] == "selected/model:free"
     assert span.attributes["llm.request.model"] == "openrouter/free"
+
+
+def test_wire_reuses_unchanged_state_sections_without_removing_new_observations():
+    import json
+    baseline = {"task_definitions": [{"task_id": "load", "retries": 3}], "run": {"state": "failed"}, "snapshot": {"state": "failed", "observed_at": "old"}}
+    current = {**baseline, "snapshot": {"state": "failed", "observed_at": "new"}}
+    session = SimpleNamespace(clean=lambda value: value, initial_state=baseline)
+    message = {"role": "tool", "content": json.dumps({"source": "airflow:task_state", "data": current, "reference": "evidence:state:1"})}
+    result = AgentSession.clean_message(session, message)
+    data = json.loads(result["content"])["data"]
+    assert data["task_definitions"] == {"same_as": "context:fresh_state.data.task_definitions"}
+    assert data["run"] == {"same_as": "context:fresh_state.data.run"}
+    assert data["snapshot"]["observed_at"] == "new"
+    assert current["task_definitions"] == baseline["task_definitions"]
