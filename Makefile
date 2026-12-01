@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 COMPOSE := docker compose --env-file .env -f airflow/docker-compose.yml
 
-.PHONY: help setup setup-env run api stop logs compose-check airflow-up airflow-down airflow-bootstrap test eval provider-smoke curl-triage curl-resolve
+.PHONY: help setup setup-env run api stop logs compose-check airflow-up airflow-down airflow-bootstrap demo-prepare demo demo-live demo-verify-six test eval provider-smoke curl-triage curl-resolve
 
 help:
 	@echo "  setup             Prepare local settings and install dependencies"
@@ -14,6 +14,10 @@ help:
 	@echo "  airflow-up        Start the complete local stack"
 	@echo "  airflow-down      Stop the stack and keep its data"
 	@echo "  airflow-bootstrap Seed sample state and trigger runs. Requires permission."
+	@echo "  demo-prepare      Start and check local demo services"
+	@echo "  demo              Run one fresh callback-driven Airflow demo"
+	@echo "  demo-live         Alias for demo"
+	@echo "  demo-verify-six   Check six cases with controlled evidence and the live model"
 	@echo "  test              Run the sample-data test suite"
 	@echo "  eval              Run offline policy and operational stage checks"
 	@echo "  provider-smoke    Run the offline provider compatibility check"
@@ -50,6 +54,17 @@ airflow-down: stop
 # This command changes sample data and starts new pipeline runs.
 airflow-bootstrap:
 	uv run --env-file .env bash -c 'cd airflow && bash ./bootstrap.sh'
+
+demo-prepare:
+	uv run --env-file .env python -m scripts.demo prepare
+
+demo:
+	uv run --env-file .env python -m scripts.demo live --scenario $(or $(SCENARIO),web_analytics)
+
+demo-live: demo
+
+demo-verify-six:
+	uv run --env-file .env python -m scripts.demo live --acceptance
 
 test:
 	uv run --env-file .env pytest -v

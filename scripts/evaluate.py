@@ -82,16 +82,34 @@ def evaluate_case(case, worker, *, model=False, settings=None):
     inputs = case['input']
     event = dict(inputs['event'])
     backend = SampleEvidence(inputs.get('evidence', {}))
+    raw_assessments = []
     if model:
         event['event_id'] += ':' + uuid4().hex
         event['metadata'] = {'sample_evidence': inputs.get('evidence', {}), 'sample_data': True}
-        dag_id = {'pl_crm_sync': 'crm_sync', 'pl_report_export': 'report_export'}[event['pipeline_id']]
-        task_id = {'crm_sync': 'extract_from_salesforce', 'report_export': 'upload_to_portal'}[dag_id]
+        dag_id = {
+            'pl_crm_sync': 'crm_sync', 'pl_market_feed': 'market_feed_legacy',
+            'pl_risk_scores': 'risk_scores', 'pl_revenue_daily': 'revenue_daily',
+            'pl_web_analytics': 'web_analytics', 'pl_report_export': 'report_export',
+        }[event['pipeline_id']]
+        task_id = {
+            'crm_sync': 'extract_from_salesforce', 'market_feed_legacy': 'ingest_bloomberg_feed',
+            'risk_scores': 'fetch_account_positions', 'revenue_daily': 'validate_checksums',
+            'web_analytics': 'aggregate_metrics', 'report_export': 'upload_to_portal',
+        }[dag_id]
         event['target'] = {'airflow_instance': 'evaluation-sample', 'dag_id': dag_id, 'run_id': event['event_id'], 'task_id': task_id, 'map_index': -1, 'observed_try_number': 1}
         event['attempt_history'] = [{'try_number': 1, 'state': 'failed', 'observed_at': event['timestamp'], 'evidence_refs': ['sample:failed-attempt']}]
     offline_settings = ModelSettings(api_key='offline-unused', input_price=Decimal('0'), output_price=Decimal('0'), price_source='offline-evaluation')
     transport = None if model else httpx.MockTransport(offline_provider)
     runner = AgentRunner(worker, backend, transport=transport, settings=settings or offline_settings)
+    if model:
+        original_run = runner._run
+
+        async def capture_assessment(*args, **kwargs):
+            assessment = await original_run(*args, **kwargs)
+            raw_assessments.append(assessment)
+            return assessment
+
+        runner._run = capture_assessment
     with TestClient(create_app(worker=worker, adapter=backend, runner=runner)) as client:
         response = client.post('/triage', json=event)
         decision = response.json()
@@ -130,6 +148,16 @@ def evaluate_case(case, worker, *, model=False, settings=None):
             result['status'] = 'no_valid_model_assessment'
         result['incident_id'] = incident_id
         result['calls'] = calls
+        result['model_assessment_action'] = raw_assessments[0].action if raw_assessments else None
+        result['effective_policy_action'] = decision.get('action')
+        result['assessment_status'] = decision.get('investigation_status')
+        result['investigation_id'] = decision.get('investigation_id')
+        result['assessment_id'] = decision.get('assessment_id')
+        result['call_id'] = decision.get('call_id')
+        result['target'] = decision.get('target')
+        result['stop_reason'] = decision.get('stop_reason')
+        if result['model_assessment_action'] != expected.get('action'):
+            result['status'] = 'failed'
     return result
 
 
