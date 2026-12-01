@@ -18,9 +18,13 @@ Checkout: `/Users/ratniel/.codex/worktrees/7fd7/NVG-Crestovian-Analytics`.
 10. Check operation records and Airflow task results after approval.
 
 Steps 1 through 7 completed with live services and model requests.
-The final plan awaits dashboard approval.
-Execution and verification remain untested for this plan.
-No supplied DAG, callback, fixture, bootstrap script, or Compose file changed.
+The user later approved the final plan on the dashboard.
+All three stored operations succeeded.
+The incident is `resolved` with verification status `task_recovery_observed`.
+The plan status remains `executing`; this is a known consistency gap.
+External dashboard refresh and source completeness remain unverified.
+This validation session did not change a supplied DAG, callback, fixture, bootstrap script, or Compose file.
+The complete PR contains earlier callback and Compose integration changes.
 No bootstrap command ran during this check.
 The observed web and legacy market failures came from scheduled runs.
 Separate CRM sample events tested the public `/triage` route.
@@ -66,13 +70,9 @@ The final investigation completed after context compaction.
 
 These checks do not establish live acceptance for all six pipeline scenarios.
 
-## Next task: repeatable demo commands
+## Repeatable demo commands
 
-Implement `make demo-prepare`, `make demo`, and `make demo-live` next.
-These commands do not exist yet.
-Use fresh run IDs and tracked incident IDs.
-Keep direct sample events separate from real failure callbacks.
-Seed only the local demo state.
-Keep human approval before remedial writes.
-Include native retry timing in the demo plan.
-Do not edit the supplied pipeline files.
+The demo commands are now implemented.
+Use [the demo handoff](demo-commands.md) for commands and current verification results.
+The earlier test counts above describe this validation session.
+They are not the final branch acceptance count.

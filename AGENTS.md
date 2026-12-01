@@ -20,6 +20,10 @@ Python code must control approval and execution.
 
 ## Code quality
 
+Treat the supplied `airflow/` code and pipeline definitions as read-only.
+Keep supplied `mock_data/` fixtures unchanged.
+Do not move or change DAGs, callbacks, bootstrap scripts, SQL fixtures, or Compose configuration.
+
 Write code that a person can read and debug.
 Use one processing step per line.
 Use names that describe the data or action.
@@ -63,5 +67,8 @@ The [official FAQ](https://asd-ste100.org/STE_faq.html) identifies Issue 9 as th
 ## Implementation reference
 
 Use `docs/wayfinder/implementation-brief.md` for the agreed MVP behavior.
+Use `docs/implementation/agent-investigation-contract.md` for the revised investigation contract.
+The revised contract takes precedence over earlier investigation defaults.
+Use `docs/implementation/agent-directory-structure.md` for the approved application layout.
 Use `docs/implementation/README.md` for implementation tickets and dependencies.
 Keep the decision record when a constraint changes.

@@ -14,8 +14,9 @@ help:
 	@echo "  airflow-up        Start the complete local stack"
 	@echo "  airflow-down      Stop the stack and keep its data"
 	@echo "  airflow-bootstrap Seed sample state and trigger runs. Requires permission."
-	@echo "  demo-prepare      Start and check local demo services"
+	@echo "  demo-prepare      Check running demo services without changing them"
 	@echo "  demo              Run one fresh callback-driven Airflow demo"
+	@echo "                    RETRIES=0 caps retries for a fast demo run"
 	@echo "  demo-live         Alias for demo"
 	@echo "  demo-verify-six   Check six cases with controlled evidence and the live model"
 	@echo "  test              Run the sample-data test suite"
@@ -59,7 +60,7 @@ demo-prepare:
 	uv run --env-file .env python -m scripts.demo prepare
 
 demo:
-	uv run --env-file .env python -m scripts.demo live --scenario $(or $(SCENARIO),web_analytics)
+	uv run --env-file .env python -m scripts.demo live --scenario $(or $(SCENARIO),web_analytics) $(if $(RETRIES),--retries $(RETRIES))
 
 demo-live: demo
 

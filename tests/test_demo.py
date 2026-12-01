@@ -1,7 +1,9 @@
+import json
+
 import httpx
 import pytest
 
-from scripts.demo import MODEL_SCENARIOS, SCENARIOS, assert_no_conflicting_plan, free_model_settings, investigation_ready, native_retry_policy, new_run_id, phoenix_filter, prepare, require_completed_assessments, require_run_identity, stage_failure, verify_phoenix
+from scripts.demo import MODEL_SCENARIOS, SCENARIOS, apply_retry_override, assert_no_conflicting_plan, free_model_settings, investigation_ready, native_retry_policy, new_run_id, phoenix_filter, prepare, require_completed_assessments, require_retry_override, require_run_identity, require_unstarted_task_instance, retry_override_program, stage_failure, trigger_and_follow, verify_phoenix
 
 
 def test_demo_scenarios_cover_supplied_pipelines():
@@ -102,15 +104,57 @@ def test_web_setup_stops_on_airflow_http_failure(monkeypatch):
         stage_failure('web_analytics')
 
 
-def test_partial_prepare_fails_after_start_without_stopping_existing_services(monkeypatch):
+def test_prepare_checks_running_services_without_lifecycle_commands(monkeypatch):
     commands = []
-    monkeypatch.setattr('scripts.demo.Settings.from_env', lambda: None)
-    monkeypatch.setattr('scripts.demo.free_model_settings', lambda: None)
-    monkeypatch.setattr('scripts.demo.run', lambda command, **kwargs: commands.append(command))
+    services = ('postgres', 'phoenix', 'airflow-webserver', 'airflow-scheduler', 'triage', 'resolver', 'worker')
+    status = '\n'.join(json.dumps({
+        'Service': service,
+        'State': 'running',
+        'Health': '' if service == 'worker' else 'healthy',
+    }) for service in services)
+
+    class CommandResult:
+        stdout = status
+
+    monkeypatch.setattr('scripts.demo.run', lambda command, **kwargs: commands.append((command, kwargs)) or CommandResult())
 
     class Response:
+        def __init__(self, body=None):
+            self.body = body
+
         def raise_for_status(self):
-            raise httpx.HTTPStatusError('not ready', request=httpx.Request('GET', 'http://local'), response=httpx.Response(503))
+            return None
+
+        def json(self):
+            return self.body
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def get(self, url):
+            if url.endswith('/health'):
+                return Response({'metadatabase': {'status': 'healthy'}})
+            return Response()
+
+    monkeypatch.setattr('scripts.demo.httpx.Client', lambda **kwargs: Client())
+    prepare()
+    assert len(commands) == 1
+    assert commands[0][0][-3:] == ['ps', '--format', 'json']
+    assert commands[0][1] == {'capture_output': True}
+
+
+def test_prepare_explains_how_to_start_missing_services(monkeypatch):
+    monkeypatch.setattr('scripts.demo.run', lambda command, **kwargs: type('Result', (), {'stdout': ''})())
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {'metadatabase': {'status': 'healthy'}}
 
     class Client:
         def __enter__(self):
@@ -123,10 +167,8 @@ def test_partial_prepare_fails_after_start_without_stopping_existing_services(mo
             return Response()
 
     monkeypatch.setattr('scripts.demo.httpx.Client', lambda **kwargs: Client())
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(RuntimeError, match='make run'):
         prepare()
-    assert any(command[0:2] == ['docker', 'compose'] and 'up' in command for command in commands)
-    assert not any('down' in command for command in commands)
 
 
 def test_resolved_plan_with_successful_operations_does_not_block_web_demo(monkeypatch):
@@ -165,8 +207,9 @@ def test_resolved_plan_with_successful_operations_does_not_block_web_demo(monkey
 def test_successful_operations_do_not_clear_an_unresolved_plan_guard(monkeypatch):
     operations = [{'operation_id': 'set-variable', 'kind': 'set_variable', 'setting_key': 'web_analytics_user_column'}]
     incident = {
+        'incident_id': 'old',
         'status': 'verifying',
-        'plans': [{'status': 'verifying', 'operations': operations}],
+        'plans': [{'plan_id': 'plan-1', 'version': 1, 'status': 'verifying', 'operations': operations}],
         'operations': [{'status': 'succeeded', 'operation': operations[0]}],
     }
 
@@ -192,7 +235,9 @@ def test_successful_operations_do_not_clear_an_unresolved_plan_guard(monkeypatch
 
 def test_pending_web_plan_blocks_failure_injection(monkeypatch):
     incident = {
-        'plans': [{'status': 'pending_approval', 'operations': [{'kind': 'set_variable', 'setting_key': 'web_analytics_user_column'}]}],
+        'incident_id': 'incident-1',
+        'status': 'pending_approval',
+        'plans': [{'plan_id': 'plan-1', 'version': 2, 'status': 'pending_approval', 'operations': [{'kind': 'set_variable', 'setting_key': 'web_analytics_user_column'}]}],
         'operations': [],
     }
 
@@ -208,11 +253,11 @@ def test_pending_web_plan_blocks_failure_injection(monkeypatch):
 
     def get(url, **kwargs):
         if url.endswith('/incidents'):
-            return Response([{'incident_id': 'old', 'target': {'dag_id': 'web_analytics'}}])
+            return Response([{'incident_id': 'incident-1', 'target': {'dag_id': 'web_analytics', 'run_id': 'run-1'}}])
         return Response(incident)
 
     monkeypatch.setattr('scripts.demo.httpx.get', get)
-    with pytest.raises(RuntimeError, match='conflicting plan'):
+    with pytest.raises(RuntimeError, match='incident incident-1, plan plan-1 version 2, run run-1.*pending_approval.*web_analytics_user_column.*human review'):
         assert_no_conflicting_plan('web_analytics', None, 'web_analytics_user_column')
 
 
@@ -230,6 +275,62 @@ def test_native_retry_policy_reads_airflow_timedelta(monkeypatch):
         'retry_delay': {'__type': 'TimeDelta', 'days': 0, 'seconds': 300, 'microseconds': 0},
     })
     assert native_retry_policy('web_analytics') == (3, '5 minutes')
+
+
+def test_retry_override_accepts_only_supported_retry_counts():
+    assert require_retry_override(0, 3) == 0
+    assert require_retry_override(1, 3) == 1
+    for retries in (-1, 4, True):
+        with pytest.raises(ValueError):
+            require_retry_override(retries, 3)
+
+
+def test_retry_override_requires_a_fresh_task_instance():
+    class TaskInstance:
+        state = 'scheduled'
+        _try_number = 0
+        max_tries = 3
+
+    assert require_unstarted_task_instance(TaskInstance(), 3) == 3
+    with pytest.raises(RuntimeError, match='did not create'):
+        require_unstarted_task_instance(None, 3)
+    TaskInstance.state = 'running'
+    with pytest.raises(RuntimeError, match='already started'):
+        require_unstarted_task_instance(TaskInstance(), 3)
+    TaskInstance.state = 'scheduled'
+    TaskInstance._try_number = 1
+    with pytest.raises(RuntimeError, match='already started'):
+        require_unstarted_task_instance(TaskInstance(), 3)
+
+
+def test_retry_override_targets_only_the_fresh_task_instance():
+    program = retry_override_program()
+    for field in ('dag_id', 'run_id', 'task_id', 'map_index'):
+        assert f'TaskInstance.{field} ==' in program
+    assert '.with_for_update()' in program
+    assert 'task_instance.max_tries = requested_retries' in program
+    compile(program, '<airflow_retry_override>', 'exec')
+
+
+def test_retry_override_command_scopes_the_orm_update_to_one_run(monkeypatch):
+    command_result = {
+        'dag_id': 'web_analytics',
+        'run_id': 'run-1',
+        'task_id': 'aggregate_metrics',
+        'configured_retries': 3,
+        'effective_retries': 0,
+    }
+    captured = {}
+
+    def run(command, **kwargs):
+        captured['command'] = command
+        captured['program'] = kwargs['input']
+        return type('Result', (), {'returncode': 0, 'stdout': json.dumps(command_result)})()
+
+    monkeypatch.setattr('scripts.demo.subprocess.run', run)
+    assert apply_retry_override('web_analytics', 'run-1', 'aggregate_metrics', 0, 3) == command_result
+    assert captured['command'][-5:] == ['web_analytics', 'run-1', 'aggregate_metrics', '0', '3']
+    assert all(f'TaskInstance.{field} ==' in captured['program'] for field in ('dag_id', 'run_id', 'task_id', 'map_index'))
 
 
 def test_callback_incident_without_triage_is_not_complete():
@@ -296,5 +397,74 @@ def test_phoenix_verification_rejects_missing_call_span(monkeypatch):
             return {'data': [{'attributes': {'incident.id': 'incident-1', 'session.id': 'incident-1'}}]}
 
     monkeypatch.setattr('scripts.demo.httpx.get', lambda *args, **kwargs: Response())
+    monkeypatch.setattr('scripts.demo.time.monotonic', iter((0, 60)).__next__)
     with pytest.raises(RuntimeError, match='Phoenix is missing model-call spans'):
         verify_phoenix(incident)
+
+
+def test_phoenix_verification_waits_for_persisted_model_calls(monkeypatch):
+    incident = {'incident_id': 'incident-1', 'model_calls': [{'call_id': 'call-1'}]}
+    row = {'attributes': {'incident.id': 'incident-1', 'session.id': 'incident-1', 'call.id': 'call-1'}}
+    responses = iter(({'data': []}, {'data': [row]}))
+    sleeps = []
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return next(responses)
+
+    monkeypatch.setattr('scripts.demo.httpx.get', lambda *args, **kwargs: Response())
+    monkeypatch.setattr('scripts.demo.time.sleep', lambda duration: sleeps.append(duration))
+    assert verify_phoenix(incident) == {'span_count': 1, 'call_ids': ['call-1']}
+    assert sleeps == [2]
+
+
+def test_stopped_agent_reason_is_reported_before_phoenix_failure(monkeypatch, capsys):
+    incident = {
+        'incident_id': 'incident-1',
+        'target': {'dag_id': 'web_analytics', 'task_id': 'aggregate_metrics', 'run_id': 'run-1'},
+        'triage': {'investigation_status': 'stopped', 'investigation_id': 'investigation-1', 'assessment_id': 'assessment-1', 'stop_reason': 'Provider returned HTTP 429.'},
+        'resolution': None,
+        'plans': [],
+    }
+
+    class Response:
+        def __init__(self, body):
+            self.body = body
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.body
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def post(self, path, json):
+            return Response({'dag_run_id': json['dag_run_id']})
+
+        def get(self, path):
+            return Response({'task_instances': [{'task_id': 'aggregate_metrics', 'state': 'failed', 'try_number': 1}]})
+
+    def get(url, **kwargs):
+        if url.endswith('/incidents'):
+            return Response([{'incident_id': 'incident-1', 'target': incident['target']}])
+        return Response(incident)
+
+    monkeypatch.setattr('scripts.demo.airflow_client', Client)
+    monkeypatch.setattr('scripts.demo.new_run_id', lambda: 'run-1')
+    monkeypatch.setattr('scripts.demo.get_json', lambda *args: {'state': 'failed'})
+    monkeypatch.setattr('scripts.demo.httpx.get', get)
+    monkeypatch.setattr('scripts.demo.time.sleep', lambda _: None)
+    monkeypatch.setattr('scripts.demo.verify_phoenix', lambda _: pytest.fail('Phoenix ran before the agent stop check'))
+
+    with pytest.raises(RuntimeError, match='investigation-1 stopped: Provider returned HTTP 429'):
+        trigger_and_follow('web_analytics', 1)
+    assert 'Provider returned HTTP 429' in capsys.readouterr().out

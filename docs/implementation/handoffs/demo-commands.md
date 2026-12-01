@@ -2,8 +2,10 @@
 
 Date: 1 December 2026.
 
-Run `make demo-prepare` to check configuration and start local services.
-This command does not seed history or reset scenario state.
+Run `make run` to build and start local services.
+Run `make demo-prepare` to check service readiness.
+This command does not start, rebuild, recreate, restart, or stop services.
+It does not seed history or reset scenario state.
 
 Run `make demo` for one real web configuration failure through Airflow.
 The command creates a fresh DAG run and follows its native retries and callback.
@@ -11,11 +13,20 @@ It waits for stored agent results and verifies Phoenix spans for the incident.
 Set `SCENARIO` to one of `crm_sync`, `market_feed_legacy`, `risk_scores`, `revenue_daily`, `web_analytics`, or `report_export` to select another case.
 Run `make demo-live` as an alias for `make demo`.
 
+Run `make demo RETRIES=0` for a fast demo.
+This option caps retries for the new task instance only.
+The task makes one attempt and keeps the supplied failure callback.
+The command reports the configured and effective retry counts.
+This run does not check the full native retry policy.
+
 Native retry delays remain enabled.
 The command leaves any plan for human review.
 It does not approve a plan or execute recovery.
 The plan guard checks the latest 500 incidents.
 The guard can miss an older active plan when history exceeds 500 records.
+The web demo uses the shared Airflow Variable `web_analytics_user_column`.
+An unresolved plan for this Variable blocks another web demo, even when it uses a new run ID.
+Resolve the plan through human review before you run another web demo.
 
 Run `make demo-verify-six` for six actual-model checks.
 The command uses the configured `openrouter/free` model and the shared budget.
