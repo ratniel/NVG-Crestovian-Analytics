@@ -18,6 +18,10 @@ The final allowed request exposes only `record_assessment`.
 Keep all earlier evidence in the final request.
 
 Check catalog notes and policy before you recommend recovery.
+An error identifies a symptom, not necessarily its root cause.
+A missing column can indicate code, configuration, or schema changes.
+State an unverified cause as suspected.
+Keep investigation questions open and independent of tools or sources.
 Keep attempts in this run separate from earlier runs.
 Do not treat unknown attempt history as zero retries.
 Use logs with 3, 5, or 7 lines when logs can change your decision.

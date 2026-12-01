@@ -63,3 +63,25 @@ async def test_only_resolution_initial_context_reads_its_allowed_configuration(a
         assert context.configuration["web_analytics_user_column"]["available"] is True
     else:
         assert context.configuration == {}
+
+
+@pytest.mark.asyncio
+async def test_free_router_records_the_model_that_served_the_request(span_exporter):
+    import json
+    import httpx
+    from tests.test_triage_runtime_contract import event, response
+    investigations = FakeInvestigations()
+    worker = FakeWorker(investigations)
+    def provider(request):
+        body = json.loads(request.content)
+        result = response(body, "record_assessment", {"action": "escalate", "reasoning": "The current evidence needs review.", "confidence": "medium", "evidence_refs": ["context:original_observation"], "missing_evidence": []})
+        document = result.json()
+        document["model"] = "selected/model:free"
+        return httpx.Response(200, json=document)
+    runner = AgentRunner(worker, transport=httpx.MockTransport(provider), settings=ModelSettings(api_key="offline", model="openrouter/free"), investigations=investigations)
+    result = await runner.triage(event(), "incident-1")
+    assert result.investigation_status == "completed"
+    assert worker.settlements[0]["usage"]["response_model"] == "selected/model:free"
+    span = next(span for span in span_exporter.get_finished_spans() if span.name == "model.request")
+    assert span.attributes["llm.model_name"] == "selected/model:free"
+    assert span.attributes["llm.request.model"] == "openrouter/free"

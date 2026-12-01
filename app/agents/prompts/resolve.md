@@ -46,6 +46,10 @@ Use retry only when evidence supports a next attempt.
 Past retries do not prove a current repair or upstream recovery.
 Escalate when evidence supports review or an essential fact remains unavailable.
 State uncertainty when evidence does not establish the root cause.
+Use missing_evidence only for facts required to validate your action.
+Do not list optional checks or future approved operations as blockers.
+Earlier run history is optional for a verified configuration repair.
+Current logs, configuration, and schema can establish that repair.
 Keep confidence tied to support for the action, not cause certainty.
 
 Python prepares and validates any recovery plan after your assessment.

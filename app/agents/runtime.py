@@ -252,12 +252,18 @@ class AgentSession:
                 if actual_cost is None:
                     actual_cost = (Decimal(prompt) * price_in + Decimal(billable_output) * price_out) / Decimal(1000000)
                     actual_cost = actual_cost.quantize(Decimal('0.00000001'), rounding=ROUND_UP)
+        response_model = document.get('model')
+        if isinstance(response_model, str) and 0 < len(response_model) <= 250:
+            record['response_model'] = self.clean(response_model)
         record['actual_cost'] = None if actual_cost is None else str(actual_cost)
         self.worker.settle_model_call(call_id, actual_cost, self.clean(record))
         self.activity('agent_model_completed', call_id=call_id, usage=record)
         span = self.pending_spans.pop(call_id)
         self.pending_status.pop(call_id, None)
         try:
+            if 'response_model' in record:
+                span.set_attribute('llm.model_name', record['response_model'])
+                span.set_attribute('llm.request.model', self.settings.model)
             record_output(span, {'http_status': response.status_code, 'usage': record, 'choices': self.clean(choices)}, self.secrets)
         finally:
             span.end()
