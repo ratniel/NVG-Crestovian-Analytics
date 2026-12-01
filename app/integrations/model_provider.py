@@ -8,7 +8,7 @@ from app.config import (
     RESOLUTION_READ_LIMIT,
     RESOLUTION_REQUEST_LIMIT,
 )
-from app.integrations.model_pricing import prices_for_model
+from app.integrations.model_pricing import is_free_openrouter_model, prices_for_model
 from app.storage.worker import BudgetExceeded
 
 
@@ -80,7 +80,7 @@ def request_headers(settings):
 
 def request_options(settings):
     if settings.base_url.rstrip('/') == OPENROUTER_ENDPOINT:
-        max_price = OPENROUTER_FREE_MAX_PRICE if settings.model.endswith(':free') else OPENROUTER_MAX_PRICE
+        max_price = OPENROUTER_FREE_MAX_PRICE if is_free_openrouter_model(settings.model) else OPENROUTER_MAX_PRICE
         return {'provider': {'max_price': max_price}}
     return {}
 

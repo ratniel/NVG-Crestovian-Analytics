@@ -49,7 +49,14 @@ State uncertainty when evidence does not establish the root cause.
 Keep confidence tied to support for the action, not cause certainty.
 
 Python prepares and validates any recovery plan after your assessment.
-An executable plan needs a verified repair or confirmed upstream recovery.
+An executable plan needs a verified repair proposal or confirmed upstream recovery.
+Separate facts needed for diagnosis from future approved operations.
+Do not list a proposed operation's completion as missing evidence.
+An incorrect Variable value can support changing it before a retry.
+The Variable does not need to be corrected before plan approval.
+Read schema and current configuration to test a missing-column claim.
+A source read is optional when those facts establish the repair.
+Keep deployment uncertainty when the proposed repair depends on unverified source.
 The supported automatic repair changes one allowlisted Airflow Variable.
 Python can rerun only exact approved failed tasks in the selected run.
 Python checks exact targets, old values, new values, and preconditions.

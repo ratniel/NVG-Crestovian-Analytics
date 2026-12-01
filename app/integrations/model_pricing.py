@@ -15,8 +15,12 @@ MODEL_PRICES_PER_MILLION_TOKENS = {
 }
 
 
+def is_free_openrouter_model(model):
+    return model == 'openrouter/free' or model.endswith(':free')
+
+
 def prices_for_model(model, base_url):
     endpoint = base_url.rstrip('/')
-    if endpoint == OPENROUTER_ENDPOINT and model.endswith(':free'):
+    if endpoint == OPENROUTER_ENDPOINT and is_free_openrouter_model(model):
         return Decimal('0'), Decimal('0'), OPENROUTER_FREE_PRICING_SOURCE
     return MODEL_PRICES_PER_MILLION_TOKENS.get((endpoint, model))

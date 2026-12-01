@@ -138,3 +138,9 @@ def test_non_openrouter_provider_cost_is_not_treated_as_openrouter_cost():
         price_source='https://api.example.com/pricing',
     )
     assert reported_cost(settings, {'cost': 0.25}) is None
+
+
+def test_free_router_has_zero_price_and_zero_price_routing():
+    settings = ModelSettings(model="openrouter/free")
+    assert settings.prices()[:2] == (Decimal("0"), Decimal("0"))
+    assert request_options(settings)["provider"]["max_price"] == {"prompt": 0, "completion": 0}
