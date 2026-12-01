@@ -12,6 +12,11 @@ All four owner branches share this base.
 The integration added the shared foundation once.
 It then added triage, resolution, and service commits in order.
 
+The user approved the application package layout for this implementation.
+The migration to `app/agents/` and the related application packages is complete on this branch.
+This approval does not include changes to the supplied `airflow/` or `mock_data/` files.
+Those files remain unchanged.
+
 ## Branch and commit record
 
 | Package | Reviewed head | Final owner commit | Integration result |
