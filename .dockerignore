@@ -4,8 +4,6 @@
 !uv.lock
 !app/
 !app/**
-!agents/
-!agents/**
 !mock_data/
 !mock_data/**
 !airflow/

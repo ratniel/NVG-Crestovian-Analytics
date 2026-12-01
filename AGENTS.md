@@ -2,13 +2,16 @@
 
 ## Agent files
 
-Put agent code in the root `agents/` directory.
-Use `agents/triage_agent.py` for the triage agent.
-Use `agents/resolve_agent.py` for the resolution agent.
+Put agent code in `app/agents/`.
+Use `app/agents/triage_agent.py` for the triage agent.
+Use `app/agents/resolve_agent.py` for the resolution agent.
 Keep one agent in each module.
-Put each agent prompt in a separate file in `agents/prompts/`.
-Put shared agent tools in `agents/tools.py`.
+Put each agent prompt in a separate file in `app/agents/prompts/`.
+Put shared agent tools in `app/agents/tools.py`.
 Do not create a tools directory unless the shared file becomes too large to understand.
+Put model context assembly in `app/agents/context.py`.
+Put the bounded LlamaIndex interaction in `app/agents/runtime.py`.
+Keep agent definitions separate from workflow coordination.
 
 Keep HTTP routes, storage, policy checks, and execution code outside the agent modules.
 Share these functions between services.

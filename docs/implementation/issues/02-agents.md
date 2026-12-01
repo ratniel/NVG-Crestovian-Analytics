@@ -6,7 +6,7 @@ blocked_by: [01]
 # Agents and evidence tools
 
 Implement two LlamaIndex FunctionAgent configurations.
-Use the root `agents/` layout in AGENTS.md.
+Use the `app/agents/` layout in AGENTS.md.
 Keep prompts in separate files.
 Use one shared tools.py file.
 

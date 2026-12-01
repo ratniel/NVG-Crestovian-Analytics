@@ -25,6 +25,7 @@ class ResolverWorker:
         self.plan_assessments = {}
         self.updates = []
         self.prior_assessment = None
+        self.operation_records = {}
 
     def open_incident(self, target):
         self.incidents["incident-1"] = {
@@ -52,7 +53,16 @@ class ResolverWorker:
         if version is None:
             version = max((stored_version for stored_id, stored_version in self.plans if stored_id == plan_id), default=None)
         plan = self.plans[(plan_id, version)]
-        return {"plan": plan, "approval": None, "assessment_id": self.plan_assessments.get((plan_id, version))}
+        return {
+            "plan": plan,
+            "approval": None,
+            "assessment_id": self.plan_assessments.get((plan_id, version)),
+            "operations": self.operation_records.get((plan_id, version), []),
+            "verification": {
+                "status": self.incidents.get("incident-1", {}).get("verification_status", "unknown"),
+                "observations": self.incidents.get("incident-1", {}).get("output_evidence"),
+            },
+        }
 
     def record_activity(self, incident_id, document):
         self.incidents[incident_id]["activity"].append(document)
@@ -184,9 +194,30 @@ def test_internal_resolve_again_uses_only_the_stored_feedback_and_prior_assessme
     worker.prior_assessment = {
         "incident_id": "incident-1",
         "investigation_id": "investigation-1",
-        "document": {"agent": "resolve", "identity": {"assessment_id": "assessment-prior"}, "assessment_id": "assessment-prior", "reasoning": "The source column changed."},
+        "document": {
+            "agent": "resolve",
+            "identity": {
+                "assessment_id": "assessment-prior",
+                "incident_id": "incident-1",
+                "investigation_id": "investigation-1",
+                "call_id": "call-prior",
+            },
+            "investigation_status": "completed",
+            "action": "retry",
+            "reasoning": "The source column changed.",
+            "confidence": "high",
+        },
     }
     worker.plan_assessments[("plan-review", 3)] = "assessment-prior"
+    worker.plans[("plan-review", 3)]["status"] = "rejected"
+    worker.plans[("plan-review", 3)]["operations"] = [
+        {"operation_id": "rerun", "kind": "rerun_task", "target": TARGET}
+    ]
+    worker.operation_records[("plan-review", 3)] = []
+    worker.incidents["incident-1"].update(
+        verification_status="unknown",
+        output_evidence={"state": "not checked"},
+    )
     runner = ResolverRunner(worker)
     app = create_app(worker=worker, adapter=ResolverAdapter(), runner=runner)
 
@@ -208,7 +239,67 @@ def test_internal_resolve_again_uses_only_the_stored_feedback_and_prior_assessme
     assert runner.request.triage is None
     assert runner.request_id == "resolve-request-new"
     assert runner.context["reviewer_feedback"] == "Refresh the task state."
-    assert runner.context["previous_resolution"]["assessment_id"] == "assessment-prior"
+    previous = runner.context["previous_resolution"]
+    assert previous["assessment"]["identity"]["assessment_id"] == "assessment-prior"
+    assert previous["plan"] == {
+        "plan_id": "plan-review",
+        "version": 3,
+        "status": "rejected",
+        "operations": [{"operation_id": "rerun", "kind": "rerun_task", "target": TARGET}],
+    }
+    assert previous["operations_attempted"] == []
+    assert previous["verification"] == {
+        "status": "unknown",
+        "observations": {"state": "not checked"},
+    }
+    assert previous["assessment"]["action"] == "retry"
+    assert previous["assessment"]["reasoning"] == "The source column changed."
+    assert "triage" not in str(previous).lower()
+
+
+def test_previous_resolution_context_keeps_recorded_operation_and_verified_observation():
+    from app.agents.context import build_previous_resolution_context
+
+    previous = build_previous_resolution_context(
+        {
+            "agent": "resolve",
+            "identity": {
+                "assessment_id": "assessment-2",
+                "incident_id": "incident-1",
+                "investigation_id": "investigation-2",
+                "call_id": "call-2",
+            },
+            "action": "retry",
+            "reasoning": "The repair passed the live schema check.",
+        },
+        {
+            "plan": {
+                "plan_id": "plan-2",
+                "version": 2,
+                "status": "executing",
+                "triage": {"action": "skip", "reasoning": "Do not include this."},
+                "operations": [{"operation_id": "rerun", "kind": "rerun_task", "target": TARGET}],
+            },
+            "operations": [{
+                "operation_key": "[\"plan-2\",2,\"rerun\"]",
+                "operation": {"operation_id": "rerun", "kind": "rerun_task", "target": TARGET},
+                "status": "succeeded",
+                "result": {"accepted": True},
+            }],
+            "verification": {"status": "task_recovery_observed", "observations": {"state": "success"}},
+        },
+    )
+
+    assert previous["assessment"]["action"] == "retry"
+    assert previous["assessment"]["reasoning"] == "The repair passed the live schema check."
+    assert previous["plan"]["status"] == "executing"
+    assert previous["operations_attempted"][0]["status"] == "succeeded"
+    assert previous["operations_attempted"][0]["result"] == {"accepted": True}
+    assert previous["verification"] == {
+        "status": "task_recovery_observed",
+        "observations": {"state": "success"},
+    }
+    assert "triage" not in str(previous).lower()
 
 
 def test_internal_triage_handoff_sends_cited_facts_without_triage_conclusions():

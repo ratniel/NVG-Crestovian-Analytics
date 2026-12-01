@@ -290,7 +290,10 @@ def test_plan_creation_links_only_matching_resolution_assessment_atomically(inve
         assessment_id="assessment-plan-v2", document=version_two_document,
     )
     worker.create_plan_with_assessment(plan.model_copy(update={"version": 2}), "assessment-plan-v2")
-    assert worker.get_plan("linked-plan", 1)["assessment_id"] == "assessment-plan"
+    first_plan = worker.get_plan("linked-plan", 1)
+    assert first_plan["assessment_id"] == "assessment-plan"
+    assert first_plan["operations"] == []
+    assert first_plan["verification"] == {"status": "unknown", "observations": None}
     assert worker.get_plan("linked-plan", 2)["assessment_id"] == "assessment-plan-v2"
     with pytest.raises(ConflictError, match="resolution assessment"):
         worker.create_plan_with_assessment(plan.model_copy(update={"version": 2}), "missing")

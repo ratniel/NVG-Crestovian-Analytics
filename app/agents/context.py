@@ -74,6 +74,70 @@ class AssessmentIdentity(BaseModel):
     call_id: str | None = None
 
 
+class PreviousResolutionContext(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    assessment: dict[str, Any]
+    plan: dict[str, Any]
+    operations_attempted: list[dict[str, Any]]
+    verification: dict[str, Any]
+
+
+def build_previous_resolution_context(assessment: Any, plan_read: Any) -> dict[str, Any]:
+    """Build bounded facts from one linked plan version and its stored outcomes."""
+    if not isinstance(assessment, dict) or not isinstance(plan_read, dict):
+        raise ValueError("The stored resolution history is invalid")
+    plan = plan_read.get("plan")
+    if not isinstance(plan, dict):
+        raise ValueError("The selected plan is unavailable")
+    identity = assessment.get("identity")
+    if not isinstance(identity, dict):
+        raise ValueError("The prior assessment identity is unavailable")
+    allowed_assessment = {
+        "identity": {
+            key: identity[key]
+            for key in ("assessment_id", "incident_id", "investigation_id", "call_id")
+            if key in identity
+        },
+        "agent": "resolve",
+        **{
+            key: assessment[key]
+            for key in (
+                "investigation_status", "action", "reasoning", "confidence", "cause",
+                "evidence_refs", "missing_evidence", "investigation_question", "stop_reason",
+            )
+            if key in assessment
+        },
+    }
+    selected_plan = {
+        key: plan[key]
+        for key in ("plan_id", "version", "status")
+        if key in plan
+    }
+    selected_plan["operations"] = _remove_keys(plan.get("operations", []), _SECRET_KEYS)
+    attempted = [
+        {
+            key: record[key]
+            for key in ("operation_key", "operation_id", "kind", "target", "operation", "status", "submitted_at", "result")
+            if key in record
+        }
+        for record in plan_read.get("operations", [])
+        if isinstance(record, dict)
+    ]
+    verification = plan_read.get("verification")
+    verification = verification if isinstance(verification, dict) else {}
+    factual = PreviousResolutionContext(
+        assessment=allowed_assessment,
+        plan=selected_plan,
+        operations_attempted=attempted,
+        verification={
+            "status": verification.get("status", "unknown"),
+            "observations": verification.get("observations"),
+        },
+    )
+    return _remove_keys(factual.model_dump(mode="json"), _SECRET_KEYS)
+
+
 class StoredAssessment(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 

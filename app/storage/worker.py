@@ -439,10 +439,29 @@ class Worker:
                 'SELECT assessment_id FROM plan_assessments WHERE plan_id=%s AND version=%s',
                 (plan_id, version),
             ).fetchone()
+            operations = connection.execute(
+                '''SELECT document FROM operations
+                   WHERE plan_id=%s AND version=%s ORDER BY created_at''',
+                (plan_id, version),
+            ).fetchall()
+            incident = connection.execute(
+                'SELECT document FROM incidents WHERE incident_id=%s',
+                (plan['incident_id'],),
+            ).fetchone()
+            incident_document = incident['document'] if incident else {}
+            same_verification = (
+                incident_document.get('verification_plan_id') == plan_id
+                and incident_document.get('verification_plan_version') == version
+            )
             return {
                 'plan': plan,
                 'approval': row['document'] if row else None,
                 'assessment_id': link['assessment_id'] if link else None,
+                'operations': [record['document'] for record in operations],
+                'verification': {
+                    'status': incident_document.get('verification_status', 'unknown') if same_verification else 'unknown',
+                    'observations': incident_document.get('output_evidence') if same_verification else None,
+                },
             }
 
     def save_plan(self, plan_id, version):

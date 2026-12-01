@@ -85,6 +85,26 @@ def request_options(settings):
     return {}
 
 
+def function_calling_model(settings, async_http_client):
+    """Build the configured LlamaIndex provider with SDK retries disabled."""
+    from llama_index.llms.openai_like import OpenAILike
+
+    return OpenAILike(
+        model=settings.model,
+        api_base=settings.base_url,
+        api_key=settings.api_key,
+        max_tokens=settings.max_output_tokens,
+        temperature=0,
+        timeout=settings.timeout,
+        max_retries=0,
+        is_chat_model=True,
+        is_function_calling_model=True,
+        strict=False,
+        additional_kwargs={},
+        async_http_client=async_http_client,
+    )
+
+
 def reported_cost(settings, usage):
     if settings.base_url.rstrip('/') != OPENROUTER_ENDPOINT or not isinstance(usage, dict):
         return None

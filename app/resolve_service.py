@@ -5,6 +5,7 @@ from dataclasses import replace
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.agents.context import build_previous_resolution_context
 from app.domain.models import RecoveryPlan, ResolveDecision, ResolveRequest, TriageDecision
 from app.integrations.catalog import catalog_entry, pipeline_for_dag
 from app.service import local_client, request_context, service_app
@@ -104,15 +105,21 @@ def create_app(*, worker=None, adapter=None, runner=None):
             )})
         previous_resolution = None
         if job.prior_assessment_id:
-            linked_id = await asyncio.to_thread(
-                assessment_id_for_plan, worker, job.plan_id, job.plan_version,
-            )
-            if linked_id != job.prior_assessment_id:
+            stored_plan = await asyncio.to_thread(worker.get_plan, job.plan_id, job.plan_version)
+            if stored_plan.get('assessment_id') != job.prior_assessment_id:
                 raise ConflictError('The reviewer job does not match the stored plan assessment')
-            stored = await asyncio.to_thread(runner.investigations.assessment, linked_id)
-            if stored['incident_id'] != incident_id or stored['document'].get('agent') != 'resolve':
+            stored = await asyncio.to_thread(runner.investigations.assessment, job.prior_assessment_id)
+            identity = stored.get('document', {}).get('identity', {})
+            if (
+                stored['incident_id'] != incident_id
+                or stored['investigation_id'] != job.investigation_id
+                or stored['document'].get('agent') != 'resolve'
+                or identity.get('assessment_id') != job.prior_assessment_id
+                or identity.get('incident_id') != incident_id
+                or identity.get('investigation_id') != job.investigation_id
+            ):
                 raise ConflictError('The prior resolution assessment does not match the incident')
-            previous_resolution = stored['document']
+            previous_resolution = build_previous_resolution_context(stored['document'], stored_plan)
         return await prepare_resolution(
             request_body,
             request_id=job.request_id,

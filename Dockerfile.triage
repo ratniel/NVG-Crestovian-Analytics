@@ -8,7 +8,6 @@ ENV PATH="/app/.venv/bin:$PATH" \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-cache
 COPY app ./app
-COPY agents ./agents
 COPY mock_data ./mock_data
 COPY airflow/dags ./airflow/dags
 USER 10001:10001

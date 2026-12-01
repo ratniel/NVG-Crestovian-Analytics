@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
+from llama_index.core.tools import FunctionTool
 
 from app.integrations.history import history_evidence
 from app.agents.context import EvidenceItem
@@ -31,12 +32,43 @@ class EvidenceTools:
     def __init__(self, session):
         self.session = session
 
+    def function_tools(self):
+        if self.session.agent == 'triage':
+            read = FunctionTool.from_defaults(async_fn=self.read_triage_evidence, name='read_evidence')
+        else:
+            read = FunctionTool.from_defaults(async_fn=self.read_evidence)
+        assessment = FunctionTool.from_defaults(async_fn=self.record_assessment, return_direct=True)
+        return [read, assessment]
+
+    async def read_triage_evidence(
+        self,
+        kind: Literal['catalog', 'logs', 'history', 'attempts', 'task_state'],
+        line_count: Literal[3, 5, 7] = 5,
+        task_ids: list[str] | None = None,
+        try_numbers: list[int] | None = None,
+        cursor: int = 0,
+    ) -> str:
+        try:
+            query = TriageEvidenceRead(
+                kind=kind,
+                line_count=line_count,
+                task_ids=task_ids or [],
+                try_numbers=try_numbers or [],
+                cursor=cursor,
+            )
+        except ValueError:
+            return self.unavailable(kind, 'unsupported_read', 'This evidence source is not available to triage')
+        return await self.read_evidence(**query.model_dump())
+
     async def read_evidence(self, kind: Literal['catalog', 'logs', 'history', 'attempts', 'source', 'task_state', 'configuration', 'schema'], line_count: Literal[3, 5, 7] = 5, task_ids: list[str] | None = None, try_numbers: list[int] | None = None, cursor: int = 0) -> str:
         """Read bounded evidence for this incident. Return its reference with the data."""
         session = self.session
-        query = EvidenceRead(kind=kind, line_count=line_count, task_ids=task_ids or [], try_numbers=try_numbers or [], cursor=cursor)
         if session.agent == 'triage' and kind not in {'catalog', 'logs', 'history', 'attempts', 'task_state'}:
             return self.unavailable(kind, 'unsupported_read', 'This evidence source is not available to triage')
+        if session.active_request_number >= session.request_limit:
+            session.activity('agent_tool_rejected', call_id=session.active_call_id, reason='Evidence reads are not allowed on the final provider request.')
+            return self.unavailable(kind, 'final_request', 'Evidence reads are not allowed on the final provider request')
+        query = EvidenceRead(kind=kind, line_count=line_count, task_ids=task_ids or [], try_numbers=try_numbers or [], cursor=cursor)
         session.reserve_read()
         with observation('evidence.' + kind, 'TOOL', session.incident_id, session.agent, query.model_dump(), session.secrets, investigation_id=session.identity.investigation_id, call_id=session.active_call_id) as span:
             try:
@@ -91,7 +123,7 @@ class EvidenceTools:
         return self.bound_logs(document, query) if kind == 'logs' else document
 
     def unavailable(self, kind, error_type, message):
-        return json.dumps({'source': kind, 'available': False, 'error_type': error_type, 'error': message})
+        return json.dumps({'source': kind, 'available': False, 'error_type': error_type, 'error': message, 'rejected': error_type == 'unsupported_read'})
 
     def failure(self, kind, error):
         return {'source': kind, 'observed_at': datetime.now(timezone.utc).isoformat(), 'available': False, 'data': None, 'error': type(error).__name__ + ': evidence read failed'}
@@ -163,56 +195,6 @@ class EvidenceTools:
             log['lines'] = bounded
         return document
 
-    def record_assessment(self, action: Literal['retry', 'skip', 'escalate'], reasoning: str, confidence: Literal['high', 'medium', 'low'], evidence_refs: list[str], missing_evidence: list[str], cause: str | None = None, investigation_question: str | None = None):
+    async def record_assessment(self, action: Literal['retry', 'skip', 'escalate'], reasoning: str, confidence: Literal['high', 'medium', 'low'], evidence_refs: list[str], missing_evidence: list[str], cause: str | None = None, investigation_question: str | None = None):
         """Return the final typed assessment after actual evidence reads. No action executes."""
         return self.session.finish(action=action, reasoning=reasoning, confidence=confidence, evidence_refs=evidence_refs, missing_evidence=missing_evidence, cause=cause, investigation_question=investigation_question)
-
-    def definitions(self, *, final_only=False):
-        if final_only:
-            names = {'record_assessment'}
-        else:
-            names = {'read_evidence', 'record_assessment'}
-        definitions = []
-        if 'read_evidence' in names:
-            kinds = ['catalog', 'logs', 'history', 'attempts', 'task_state'] if self.session.agent == 'triage' else ['catalog', 'logs', 'history', 'attempts', 'source', 'task_state', 'configuration', 'schema']
-            definitions.append({
-                'type': 'function',
-                'function': {
-                    'name': 'read_evidence',
-                    'description': 'Read one bounded evidence source for this investigation.',
-                    'parameters': {
-                        'type': 'object',
-                        'properties': {
-                            'kind': {'type': 'string', 'enum': kinds},
-                            'line_count': {'type': 'integer', 'enum': [3, 5, 7], 'default': 5},
-                            'task_ids': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 3},
-                            'try_numbers': {'type': 'array', 'items': {'type': 'integer'}, 'maxItems': 3},
-                            'cursor': {'type': 'integer', 'minimum': 0, 'maximum': 1000000, 'default': 0},
-                        },
-                        'required': ['kind'],
-                        'additionalProperties': False,
-                    },
-                },
-            })
-        definitions.append({
-            'type': 'function',
-            'function': {
-                'name': 'record_assessment',
-                'description': 'Record the final assessment. This tool does not execute an operation.',
-                'parameters': {
-                    'type': 'object',
-                    'properties': {
-                        'action': {'type': 'string', 'enum': ['retry', 'skip', 'escalate']},
-                        'reasoning': {'type': 'string', 'maxLength': 4000},
-                        'confidence': {'type': 'string', 'enum': ['high', 'medium', 'low']},
-                        'evidence_refs': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'maxItems': 32},
-                        'missing_evidence': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 32},
-                        'cause': {'type': ['string', 'null'], 'maxLength': 1000},
-                        'investigation_question': {'type': ['string', 'null'], 'maxLength': 1000},
-                    },
-                    'required': ['action', 'reasoning', 'confidence', 'evidence_refs', 'missing_evidence'],
-                    'additionalProperties': False,
-                },
-            },
-        })
-        return definitions

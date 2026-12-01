@@ -136,7 +136,15 @@ class RecoveryExecutor:
                     if operation.kind == 'set_variable':
                         self._validate_repair(plan)
                 self.worker.queue_job(f'verify:{plan_id}:{version}', plan.incident_id, 'verify', {'plan_id': plan_id, 'version': version})
-                return self.worker.update_incident(plan.incident_id, 'verifying', reason='Airflow accepted the operations. Recovery is not yet established.')
+                return self.worker.update_incident(
+                    plan.incident_id,
+                    'verifying',
+                    reason='Airflow accepted the operations. Recovery is not yet established.',
+                    verification_status='pending',
+                    verification_plan_id=plan_id,
+                    verification_plan_version=version,
+                    output_evidence=None,
+                )
         except (AirflowEvidenceError, ConflictError, KeyError) as error:
             return self._needs_review(plan, str(error))
 
@@ -172,16 +180,16 @@ class RecoveryExecutor:
             snapshots = [self.adapter.snapshot(operation.target) for operation in selected]
             run = self.adapter.run_state(plan.target)
             if any(snapshot.state == 'failed' for snapshot in snapshots):
-                return self.worker.update_incident(plan.incident_id, 'escalated', reason='The approved recovery failed. No further automatic clear is permitted.', verification_status='failed')
+                return self.worker.update_incident(plan.incident_id, 'escalated', reason='The approved recovery failed. No further automatic clear is permitted.', verification_status='failed', verification_plan_id=plan_id, verification_plan_version=version)
             if any(snapshot.state in {'upstream_failed', 'skipped'} for snapshot in snapshots):
-                return self.worker.update_incident(plan.incident_id, 'escalated', reason='The selected recovery task did not complete.', verification_status='failed')
+                return self.worker.update_incident(plan.incident_id, 'escalated', reason='The selected recovery task did not complete.', verification_status='failed', verification_plan_id=plan_id, verification_plan_version=version)
             if all(snapshot.state == 'success' for snapshot in snapshots) and run.get('state') == 'success':
                 output = self.adapter.output_evidence(snapshots[-1].target)
                 value = output.get('output', {})
                 zero = isinstance(value, dict) and (any(value.get(key) == 0 for key in ('rows_queried', 'reports_uploaded', 'buckets_written', 'buckets_produced')) or bool(value.get('warning')))
                 status = 'escalated' if zero else 'resolved'
                 reason = 'Zero output requires an independent source completeness check.' if zero else 'The selected tasks and DAG run succeeded. External dashboard refresh is not verified.'
-                return self.worker.update_incident(plan.incident_id, status, reason=reason, verification_status='degraded' if zero else 'task_recovery_observed', output_evidence=output)
-            return self.worker.update_incident(plan.incident_id, 'verifying', verification_status='pending')
+                return self.worker.update_incident(plan.incident_id, status, reason=reason, verification_status='degraded' if zero else 'task_recovery_observed', verification_plan_id=plan_id, verification_plan_version=version, output_evidence=output)
+            return self.worker.update_incident(plan.incident_id, 'verifying', verification_status='pending', verification_plan_id=plan_id, verification_plan_version=version)
         except AirflowEvidenceError as error:
             return self._needs_review(plan, str(error))

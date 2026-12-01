@@ -3,7 +3,6 @@ import json
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_UP
-from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -11,12 +10,12 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agents.context import AssessmentIdentity, EvidenceItem, StoredAssessment, build_initial_context, register_context_evidence, register_initial_evidence
-from app.agents.tools import EvidenceRead, EvidenceTools, TriageEvidenceRead
+from app.agents.tools import EvidenceTools
 from app.config import RESOLUTION_READ_LIMIT, RESOLUTION_REQUEST_LIMIT, TRIAGE_READ_LIMIT, TRIAGE_REQUEST_LIMIT
 from app.integrations.history import history_evidence
 from app.domain.models import PipelineEvent, RecoveryPlan, ResolveRequest, TriageDecision
 from app.agents.context import validate_assessment_reasoning
-from app.integrations.model_provider import ModelSettings, reported_cost, request_headers, request_options
+from app.integrations.model_provider import ModelSettings, function_calling_model, reported_cost, request_headers, request_options
 from app.observability.tracing import observation, record_output, sanitized, start_model_span
 from app.domain.policy import get_policy
 from app.integrations.catalog import catalog_entry, pipeline_for_dag
@@ -67,10 +66,13 @@ class AgentSession:
         self.pending_status = {}
         self.active_call_id = None
         self.active_request_number = 0
+        self.last_request_was_final = False
         self.remaining_reads = self.read_limit
         self.last_call_id = None
         self.last_trace_id = None
         self.last_span_id = None
+        self.multiple_tool_calls = False
+        self.executing_tool = False
         self.started_at = datetime.now(timezone.utc)
         self.secrets = (self.settings.api_key,)
         try:
@@ -83,6 +85,22 @@ class AgentSession:
         if self.has_incident:
             document = self.clean({'kind': kind, 'agent': self.agent, **details})
             self.worker.record_activity(self.incident_id, document)
+
+    def final_request_next(self):
+        return self.active_request_number + 1 >= self.request_limit
+
+    def reject_multiple_tool_calls(self, calls):
+        self.multiple_tool_calls = True
+        self.activity(
+            'agent_tool_rejected',
+            call_id=self.active_call_id,
+            reason='One tool call is allowed in each provider response.',
+            requested_tools=[
+                call.get('function', {}).get('name', 'unknown')
+                for call in calls
+                if isinstance(call, dict)
+            ],
+        )
 
     def start(self):
         return {'started_at': self.started_at}
@@ -153,6 +171,7 @@ class AgentSession:
             raise BudgetExceeded('This provider request was already reserved')
         self.active_call_id = call_id
         self.last_call_id = call_id
+        self.last_request_was_final = self.final_request_next()
         self.active_request_number += 1
         request.extensions['agent_call_id'] = call_id
         request.extensions['agent_price'] = (input_price, output_price, price_source)
@@ -204,6 +223,9 @@ class AgentSession:
             calls = message.get('tool_calls')
             if not isinstance(calls, list):
                 continue
+            if len(calls) > 1:
+                self.multiple_tool_calls = True
+                self.reject_multiple_tool_calls(calls)
             for call in calls:
                 if not isinstance(call, dict):
                     continue
@@ -272,19 +294,19 @@ class AgentRunner:
         event = PipelineEvent.model_validate(event)
         base = dict(event_id=event.event_id)
         assessment = await self._run(event, incident_id, 'triage', request_id=request_id)
-        if catalog_entry(event.pipeline_id) is None:
+        if assessment.investigation_status != 'stopped' and catalog_entry(event.pipeline_id) is None:
             assessment = assessment.model_copy(update={
                 'action': 'escalate',
                 'reasoning': 'The affected pipeline is missing from the catalog. Review its policy.',
                 'missing_evidence': list(dict.fromkeys(assessment.missing_evidence + ['catalog policy'])),
             })
-        elif get_policy(event.pipeline_type) is None:
+        elif assessment.investigation_status != 'stopped' and get_policy(event.pipeline_type) is None:
             assessment = assessment.model_copy(update={
                 'action': 'escalate',
                 'reasoning': 'The pipeline type has no registered policy. Review it before recovery.',
                 'missing_evidence': list(dict.fromkeys(assessment.missing_evidence + ['pipeline type policy'])),
             })
-        else:
+        elif assessment.investigation_status != 'stopped':
             policy = get_policy(event.pipeline_type)
             reason = policy.urgent_reason(event)
             if reason:
@@ -336,61 +358,35 @@ class AgentRunner:
                 item.reference: item.model_dump(mode='json')
                 for item in self.investigations.evidence_for(session.identity.investigation_id)
             }
-            tools = EvidenceTools(session)
+            evidence_tools = EvidenceTools(session)
+            tools = evidence_tools.function_tools()
             context_document = context.model_dump(mode='json')
             context_document['remaining_evidence_reads'] = session.read_limit
-            messages = [
-                {'role': 'system', 'content': self.prompt(agent)},
-                {'role': 'user', 'content': json.dumps(context_document, ensure_ascii=False)},
-            ]
             async with httpx.AsyncClient(transport=self.transport, event_hooks={'request': [session.before_request], 'response': [session.after_response]}, timeout=min(45, remaining), follow_redirects=False) as client:
                 with observation(agent + '.investigation', 'AGENT', incident_id, agent, context_document, session.secrets, investigation_id=session.identity.investigation_id) as span:
-                    while session.active_request_number < session.request_limit:
-                        final_request = session.active_request_number + 1 == session.request_limit
-                        body = {
-                            'model': self.settings.model,
-                            'messages': messages,
-                            'tools': tools.definitions(final_only=final_request),
-                            'tool_choice': 'required',
-                            'max_tokens': self.settings.max_output_tokens,
-                            'temperature': 0,
-                            'stream': False,
-                        }
-                        request = client.build_request(
-                            'POST',
-                            self.settings.base_url.rstrip('/') + '/chat/completions',
-                            headers=request_headers(self.settings),
-                            json=body,
-                        )
-                        response = await asyncio.wait_for(
-                            client.send(request, stream=True),
-                            timeout=max(0.1, remaining),
-                        )
-                        remaining = self.settings.timeout - (datetime.now(timezone.utc) - limits['started_at']).total_seconds()
-                        response.raise_for_status()
-                        message = self.response_message(response)
-                        if message is None:
-                            return self.stopped(session, 'The provider response did not contain one valid choice.')
-                        messages.append(message)
-                        calls = message.get('tool_calls')
-                        if not isinstance(calls, list) or len(calls) == 0:
-                            return self.stopped(session, 'The provider response did not request a permitted tool.')
-                        if len(calls) != 1:
-                            self.reject_tool_response(session, calls, 'One tool call is allowed in each provider response.')
-                            for rejected in calls:
-                                if isinstance(rejected, dict) and isinstance(rejected.get('id'), str):
-                                    messages.append({'role': 'tool', 'tool_call_id': rejected['id'], 'content': self.rejected_tool_result(session, 'One tool call is allowed in each response.')})
-                            if session.active_request_number >= session.request_limit:
-                                return self.stopped(session, 'The final provider response did not record an assessment.')
-                            continue
-                        call = calls[0]
-                        result = await self.run_tool(session, tools, call, final_request)
-                        messages.append({'role': 'tool', 'tool_call_id': call['id'], 'name': call['function']['name'], 'content': result})
-                        if session.final is not None:
-                            assessment = self.completed(session)
-                            record_output(span, assessment.model_dump(), session.secrets)
-                            return assessment
-                    return self.stopped(session, 'The model request allowance ended before a valid assessment.')
+                    request_headers(self.settings)
+                    llm = function_calling_model(self.settings, client)
+                    if agent == 'triage':
+                        from app.agents.triage_agent import build_triage_agent
+
+                        function_agent = build_triage_agent(llm, tools, session, timeout=min(45, remaining))
+                    else:
+                        from app.agents.resolve_agent import build_resolve_agent
+
+                        function_agent = build_resolve_agent(llm, tools, session, timeout=min(45, remaining))
+                    await asyncio.wait_for(
+                        function_agent.run(
+                            user_msg=json.dumps(context_document, ensure_ascii=False),
+                            max_iterations=session.request_limit + 1,
+                            early_stopping_method='force',
+                        ),
+                        timeout=max(0.1, remaining),
+                    )
+                    if session.final is None:
+                        return self.stopped(session, 'The model request allowance ended before a valid assessment.')
+                    assessment = self.completed(session)
+                    record_output(span, {'assessment': assessment.model_dump()}, session.secrets)
+                    return assessment
         except Exception as error:
             if isinstance(error, BudgetExceeded):
                 reason = str(error)
@@ -402,7 +398,7 @@ class AgentRunner:
                     for item in error.errors(include_input=False)
                 ])
             else:
-                reason = type(error).__name__
+                reason = type(error).__name__ + ': ' + str(error)
             response = getattr(error, 'response', None)
             if response is not None:
                 reason = 'Provider returned HTTP ' + str(response.status_code) + '.'
@@ -504,76 +500,6 @@ class AgentRunner:
             previous_resolution=event.metadata.get('previous_resolution') if session.agent == 'resolve' and event.metadata else None,
         )
 
-    @staticmethod
-    def prompt(agent):
-        if agent == 'triage':
-            from app.agents.triage_agent import triage_prompt
-
-            return triage_prompt()
-        path = Path(__file__).with_name('prompts') / 'resolve.md'
-        return path.read_text()
-
-    @staticmethod
-    def response_message(response):
-        try:
-            document = response.json()
-        except ValueError:
-            return None
-        choices = document.get('choices') if isinstance(document, dict) else None
-        if not isinstance(choices, list) or len(choices) != 1:
-            return None
-        choice = choices[0]
-        message = choice.get('message') if isinstance(choice, dict) else None
-        if not isinstance(message, dict) or message.get('role') != 'assistant':
-            return None
-        return message
-
-    def reject_tool_response(self, session, calls, reason):
-        session.activity(
-            'agent_tool_rejected',
-            call_id=session.active_call_id,
-            reason=reason,
-            requested_tools=[
-                call.get('function', {}).get('name', 'unknown')
-                for call in calls or []
-                if isinstance(call, dict)
-            ],
-        )
-
-    async def run_tool(self, session, tools, call, final_request):
-        if not isinstance(call, dict) or not isinstance(call.get('id'), str):
-            session.activity('agent_tool_rejected', call_id=session.active_call_id, reason='Invalid tool call envelope')
-            return self.rejected_tool_result(session, 'The tool call envelope is invalid.')
-        function = call.get('function')
-        if not isinstance(function, dict) or not isinstance(function.get('name'), str):
-            session.activity('agent_tool_rejected', call_id=session.active_call_id, reason='Invalid function call')
-            return self.rejected_tool_result(session, 'The function call is invalid.')
-        name = function['name']
-        try:
-            arguments = json.loads(function.get('arguments', '{}'))
-            if not isinstance(arguments, dict):
-                raise ValueError('Tool arguments must be an object')
-            if name == 'record_assessment':
-                session.finish(**arguments)
-                return json.dumps(session.final)
-            if name != 'read_evidence' or final_request:
-                raise ValueError('The requested tool is not allowed on this provider request')
-            schema = TriageEvidenceRead if session.agent == 'triage' else EvidenceRead
-            query = schema.model_validate(arguments)
-            return await tools.read_evidence(**query.model_dump())
-        except Exception as error:
-            reason = str(error) if isinstance(error, (ValueError, BudgetExceeded)) else type(error).__name__
-            session.activity('agent_tool_rejected', call_id=session.active_call_id, tool=name, reason=reason)
-            return self.rejected_tool_result(session, reason[:300])
-
-    @staticmethod
-    def rejected_tool_result(session, reason):
-        return json.dumps({
-            'rejected': reason,
-            'remaining_requests': session.request_limit - session.active_request_number,
-            'remaining_evidence_reads': session.remaining_reads,
-        })
-
     def completed(self, session):
         assessment_id = uuid4().hex
         target = session.event.target.model_dump(mode='json') if session.event.target else None
@@ -630,6 +556,9 @@ class AgentRunner:
 
     @staticmethod
     def stored_assessment_document(assessment, agent):
+        target = assessment.target
+        if hasattr(target, 'model_dump'):
+            target = target.model_dump(mode='json')
         stored = StoredAssessment(
             identity=AssessmentIdentity(
                 assessment_id=assessment.assessment_id,
@@ -638,8 +567,8 @@ class AgentRunner:
                 call_id=assessment.call_id,
             ),
             agent=agent,
-            target=assessment.target or {},
-            investigation_status=assessment.investigation_status,
+            target=target or {},
+            investigation_status=assessment.investigation_status or 'completed',
             action=assessment.action,
             reasoning=assessment.reasoning,
             confidence=assessment.confidence,

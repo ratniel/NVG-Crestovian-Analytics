@@ -133,6 +133,31 @@ def test_session_uses_shared_reasoning_validator_for_all_sentence_marks():
         validate_assessment_reasoning("One. Two. Three. Four.", "triage")
 
 
+def test_stored_assessment_document_serializes_decision_target_models():
+    target = ActionTarget(
+        airflow_instance="local",
+        dag_id="crm_sync",
+        run_id="run-1",
+        task_id="extract",
+        observed_try_number=2,
+    )
+    decision = TriageDecision(
+        event_id="triage-event",
+        action="escalate",
+        reasoning="The available evidence is incomplete.",
+        confidence="low",
+        evidence_refs=["context:original_observation"],
+        incident_id="incident-1",
+        investigation_id="investigation-1",
+        assessment_id="assessment-1",
+        target=target,
+    )
+
+    stored = AgentRunner.stored_assessment_document(decision, "triage")
+
+    assert stored["target"] == target.model_dump(mode="json")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["source", "configuration", "schema"])
 async def test_triage_read_boundary_rejects_resolution_only_evidence(kind):
@@ -186,6 +211,124 @@ async def test_duplicate_triage_request_returns_saved_assessment_without_provide
     assert first.assessment_id == second.assessment_id
     assert len(requests) == 1
     assert investigations.model_requests == 1
+
+
+@pytest.mark.asyncio
+async def test_stopped_triage_keeps_its_stop_reason_when_catalog_policy_is_missing(monkeypatch):
+    investigations = FakeInvestigations()
+    worker = FakeWorker(investigations)
+    runner = AgentRunner(worker, investigations=investigations)
+
+    async def stopped(*args, **kwargs):
+        return AgentAssessment(
+            action="escalate",
+            reasoning="The investigation stopped before a valid assessment.",
+            confidence="low",
+            evidence_refs=["context:original_observation"],
+            missing_evidence=["validated agent assessment"],
+            incident_id="stopped-policy",
+            investigation_id="investigation-1",
+            assessment_id="assessment-1",
+            investigation_status="stopped",
+            stop_reason="The provider request failed.",
+        )
+
+    monkeypatch.setattr(runner, "_run", stopped)
+    decision = await runner.triage(event().model_copy(update={"pipeline_id": "missing-catalog-entry"}), "stopped-policy")
+
+    assert decision.investigation_status == "stopped"
+    assert decision.stop_reason == "The provider request failed."
+    assert decision.reasoning == "The investigation stopped before a valid assessment."
+
+
+@pytest.mark.asyncio
+async def test_triage_uses_a_factory_created_function_agent_for_a_real_tool_round(monkeypatch):
+    from llama_index.core.agent.workflow import FunctionAgent
+    from app.agents import triage_agent
+
+    investigations = FakeInvestigations()
+    worker = FakeWorker(investigations)
+    requests = []
+    created_agents = []
+    factory = getattr(triage_agent, "build_triage_agent")
+
+    def capture_factory(*args, **kwargs):
+        agent = factory(*args, **kwargs)
+        created_agents.append(agent)
+        return agent
+
+    monkeypatch.setattr(triage_agent, "build_triage_agent", capture_factory)
+
+    def provider(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            return response(body, "read_evidence", {"kind": "catalog"})
+        result = json.loads(next(message["content"] for message in body["messages"] if message.get("role") == "tool"))
+        return response(body, "record_assessment", {
+            "action": "escalate",
+            "reasoning": "The catalog needs review.",
+            "confidence": "low",
+            "evidence_refs": [result["reference"]],
+            "missing_evidence": [],
+        })
+
+    decision = await AgentRunner(
+        worker,
+        transport=httpx.MockTransport(provider),
+        settings=ModelSettings(api_key="test-key"),
+        investigations=investigations,
+    ).triage(event(), "function-agent-triage")
+
+    assert decision.investigation_status == "completed"
+    assert len(requests) == 2
+    assert len(created_agents) == 1
+    assert isinstance(created_agents[0], FunctionAgent)
+
+
+@pytest.mark.asyncio
+async def test_resolution_uses_a_factory_created_function_agent_for_a_real_tool_round(monkeypatch):
+    from llama_index.core.agent.workflow import FunctionAgent
+    from app.agents import resolve_agent
+
+    investigations = FakeInvestigations()
+    worker = FakeWorker(investigations)
+    requests = []
+    created_agents = []
+    factory = resolve_agent.build_resolve_agent
+
+    def capture_factory(*args, **kwargs):
+        agent = factory(*args, **kwargs)
+        created_agents.append(agent)
+        return agent
+
+    monkeypatch.setattr(resolve_agent, "build_resolve_agent", capture_factory)
+
+    def provider(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            return response(body, "read_evidence", {"kind": "catalog"})
+        result = json.loads(next(message["content"] for message in body["messages"] if message.get("role") == "tool"))
+        return response(body, "record_assessment", {
+            "action": "escalate",
+            "reasoning": "The catalog needs review.",
+            "confidence": "low",
+            "evidence_refs": [result["reference"]],
+            "missing_evidence": [],
+        })
+
+    assessment = await AgentRunner(
+        worker,
+        transport=httpx.MockTransport(provider),
+        settings=ModelSettings(api_key="test-key"),
+        investigations=investigations,
+    )._run(event(), "function-agent-resolve", "resolve")
+
+    assert assessment.investigation_status == "completed"
+    assert len(requests) == 2
+    assert len(created_agents) == 1
+    assert isinstance(created_agents[0], FunctionAgent)
 
 
 @pytest.mark.asyncio
@@ -369,9 +512,11 @@ async def test_multiple_tool_calls_are_rejected_without_reading_evidence():
     result = await runner.triage(event(), "incident-2")
 
     assert result.action == "escalate"
+    assert result.investigation_status == "stopped"
     assert backend_reads == []
-    assert investigations.model_requests == 2
-    assert any(item.get("kind") == "agent_tool_rejected" for item in worker.activities)
+    assert investigations.model_requests == 1
+    rejected = [item for item in worker.activities if item.get("kind") == "agent_tool_rejected"]
+    assert rejected[0]["requested_tools"] == ["read_evidence", "read_evidence"]
 
 
 @pytest.mark.asyncio
