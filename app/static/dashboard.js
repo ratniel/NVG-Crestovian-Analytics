@@ -1,10 +1,16 @@
-import { incidentPipelineName, filterIncidents, incidentTab, reviewActions, selectedIncidentId } from "./dashboard-core.mjs";
+import { incidentAttemptLabel, incidentPipelineName, incidentProgress, incidentRunLabel, filterIncidents, incidentTab, reviewActions, selectedIncidentId } from "./dashboard-core.mjs";
 
 const byId = (id) => document.getElementById(id);
-const state = { selectedId: null, incident: null, incidents: [], tab: "unapproved", loading: false, busy: false, progressStatus: null, detailKey: 0 };
+const state = { selectedId: null, incident: null, incidents: [], tab: "awaiting-triage", loading: false, busy: false, progressStatus: null, detailKey: 0 };
 const reviewerStorageKey = "pipeline.reviewer_name";
 const pollStorageKey = "pipeline.poll_interval_ms";
-const tabs = ["unapproved", "approved", "confirmed"];
+const tabs = ["awaiting-triage", "triaged", "approved", "confirmed"];
+const tabLabels = {
+  "awaiting-triage": "Awaiting triage",
+  triaged: "Triaged",
+  approved: "Approved",
+  confirmed: "Confirmed resolutions",
+};
 const editableStatuses = new Set(["pending_approval", "saved", "needs_review"]);
 const targetFields = [
   ["airflow_instance", "Airflow instance"], ["dag_id", "DAG"], ["run_id", "Run"],
@@ -142,14 +148,23 @@ function renderIncidentList(incidents) {
     button.type = "button";
     button.dataset.incidentId = incident.incident_id;
     button.setAttribute("aria-current", String(incident.incident_id === state.selectedId));
-    const target = incident.target ?? {};
-    const changed = ["status", "plan", "approval", "operation_result"].includes(incident.latest_activity?.kind)
-      || list(incident.activity).some((item) => ["status", "plan", "approval", "operation_result"].includes(item.kind));
-    const severity = eventTimestamp(incident).severity ?? eventTimestamp(incident).metadata?.severity;
-    const status = incident.status === "queued" || !changed ? "NEW" : `UPDATED${severity ? ` · ${label(severity).toUpperCase()}` : ""}`;
+    const target = incident.target ?? incident.latest_event?.target ?? {};
+    const progress = incidentProgress(incident);
     const meta = node("span", undefined, "incident-meta");
-    meta.append(node("span", rowTime(incident)), node("span", status, `badge ${statusClass(incident.status)}`));
-    button.append(node("span", `${incidentPipelineName(incident)} · ${target.task_id ?? "Pipeline event"}`, "incident-name"), meta, node("span", rowError(incident), "incident-error"));
+    meta.append(node("span", rowTime(incident)), node("span", progress.status, `badge ${statusClass(progress.status)}`));
+    const progressLabels = node("span", undefined, "incident-progress");
+    const triageProgress = node("span", undefined, "progress-item");
+    const resolutionProgress = node("span", undefined, "progress-item");
+    triageProgress.append(node("strong", "Triage: "), document.createTextNode(progress.triage));
+    resolutionProgress.append(node("strong", "Resolution: "), document.createTextNode(progress.resolution));
+    progressLabels.append(triageProgress, resolutionProgress);
+    button.append(
+      node("span", `${incidentPipelineName(incident)} · ${target.task_id ?? "Pipeline event"}`, "incident-name"),
+      node("span", `${incidentRunLabel(incident)} · ${incidentAttemptLabel(incident)}`, "incident-runline"),
+      meta,
+      progressLabels,
+      node("span", rowError(incident), "incident-error"),
+    );
     button.addEventListener("click", () => selectIncident(incident.incident_id).catch(() => {}));
     container.append(button);
   }
@@ -158,45 +173,19 @@ function renderIncidentList(incidents) {
   byId("incident-count").textContent = String(incidents.length);
 }
 
-function renderOutcomeList(incidents) {
-  const container = byId("outcomes-list");
-  container.replaceChildren();
-  for (const incident of incidents) {
-    const target = incident.target ?? {};
-    const button = node("button", undefined, "incident-button");
-    button.type = "button";
-    button.dataset.incidentId = incident.incident_id;
-    button.setAttribute("aria-current", String(incident.incident_id === state.selectedId));
-    button.append(node("span", `${incidentPipelineName(incident)} · ${target.task_id ?? "Pipeline event"}`, "incident-name"), node("span", `${label(incident.status)} · ${rowTime(incident)}`, "incident-meta"));
-    button.addEventListener("click", () => selectIncident(incident.incident_id).catch(() => {}));
-    container.append(button);
-  }
-  if (!incidents.length) container.append(node("p", "No skipped, manual, or escalated outcomes.", "empty"));
-  byId("count-outcomes").textContent = String(incidents.length);
-}
-
 function currentSearch() {
   return byId("incident-search").value;
 }
 
 function renderLists() {
   const query = currentSearch();
-  const unapproved = filterIncidents(state.incidents, "unapproved", state.tab === "unapproved" ? query : "");
-  const approved = filterIncidents(state.incidents, "approved", state.tab === "approved" ? query : "");
-  const confirmed = filterIncidents(state.incidents, "confirmed", state.tab === "confirmed" ? query : "");
-  const outcomes = filterIncidents(state.incidents, "outcomes");
-  const counts = {
-    unapproved: filterIncidents(state.incidents, "unapproved").length,
-    approved: filterIncidents(state.incidents, "approved").length,
-    confirmed: filterIncidents(state.incidents, "confirmed").length,
-  };
+  const visible = filterIncidents(state.incidents, state.tab, query);
+  const counts = Object.fromEntries(tabs.map((tab) => [tab, filterIncidents(state.incidents, tab).length]));
   for (const tab of tabs) byId(`count-${tab}`).textContent = String(counts[tab]);
-  const visible = state.tab === "approved" ? approved : state.tab === "confirmed" ? confirmed : unapproved;
-  const tabLabel = state.tab === "confirmed" ? "Confirmed resolutions" : label(state.tab);
+  const tabLabel = tabLabels[state.tab];
   byId("incidents-heading").textContent = tabLabel;
   byId("incident-list").setAttribute("aria-label", `${tabLabel} incidents`);
   renderIncidentList(visible);
-  renderOutcomeList(outcomes);
 }
 
 function renderAssessment(section, title, assessment, maxSentences, options = {}) {
@@ -732,7 +721,8 @@ function activateTab(tab, focus = false) {
     if (selected && focus) button.focus();
   }
   byId("panel-workspace").setAttribute("aria-labelledby", `tab-${tab}`);
-  byId("search-label").textContent = `Search ${tab === "confirmed" ? "confirmed resolutions" : tab + " incidents"}`;
+  const searchName = tab === "confirmed" ? tabLabels[tab].toLocaleLowerCase() : `${tabLabels[tab].toLocaleLowerCase()} incidents`;
+  byId("search-label").textContent = `Search ${searchName}`;
   renderLists();
   const visible = filterIncidents(state.incidents, tab, currentSearch());
   const selectedVisible = visible.some((incident) => incident.incident_id === state.selectedId);
@@ -742,7 +732,7 @@ function activateTab(tab, focus = false) {
     state.incident = null;
     byId("selected-incident").hidden = true;
     byId("empty-selection").hidden = false;
-    byId("empty-selection").textContent = tab === "confirmed" ? "No verified recoveries are recorded." : tab === "approved" ? "No approved or active recoveries." : "No incidents match this view.";
+    byId("empty-selection").textContent = tab === "confirmed" ? "No verified recoveries are recorded." : `No ${tabLabels[tab].toLocaleLowerCase()} incidents match this view.`;
   }
 }
 

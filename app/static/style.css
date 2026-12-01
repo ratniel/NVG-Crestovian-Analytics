@@ -95,11 +95,15 @@ code, .identifier { font-family: ui-monospace, SFMono-Regular, Consolas, monospa
 .search-label { margin-top: .3rem; color: var(--muted); }
 .search { margin-bottom: .7rem; }
 .incident-list { display: flex; flex-direction: column; gap: .12rem; }
-.incident-button { display: block; width: 100%; min-height: 68px; border-color: transparent; padding: .6rem .7rem; text-align: left; background: transparent; }
+.incident-button { display: block; width: 100%; min-height: 88px; border-color: transparent; padding: .6rem .7rem; text-align: left; background: transparent; }
 .incident-button[aria-current="true"] { border-color: #d9e1e6; background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
 .incident-button span { display: block; overflow-wrap: anywhere; }
 .incident-name { margin-bottom: .12rem; font-weight: 620; }
 .incident-meta { display: flex !important; align-items: center; justify-content: space-between; gap: .3rem; color: var(--muted); font-size: .78rem; }
+.incident-runline { margin-top: .12rem; color: var(--muted); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.incident-progress { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .2rem; margin-top: .25rem; font-size: .72rem; }
+.progress-item { color: #555752; }
+.progress-item strong { color: var(--muted); font-weight: 600; }
 .incident-error { margin-top: .12rem; color: var(--muted); font-size: .77rem; }
 .badge { display: inline-flex !important; width: fit-content; align-items: center; border-radius: 3px; padding: .1rem .38rem; font-size: .68rem; font-weight: 650; letter-spacing: .025em; text-transform: uppercase; }
 .status { display: inline-block; max-width: 220px; border-radius: 3px; padding: .3rem .55rem; color: #46596a; background: var(--accent-soft); font-size: .76rem; font-weight: 650; text-align: center; }
@@ -107,9 +111,10 @@ code, .identifier { font-family: ui-monospace, SFMono-Regular, Consolas, monospa
 .status-review, .status-pending_approval, .status-saved, .status-verifying { color: var(--warning); background: var(--warning-soft); }
 .status-approved, .status-executing, .status-investigating { color: var(--accent); background: var(--accent-soft); }
 .status-resolved, .status-success { color: var(--success); background: var(--success-soft); }
-.outcome-history { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .7rem; }
-.outcome-history > summary, .disclosure > summary { color: #4b4c49; font-weight: 600; }
-.outcome-history .incident-list { margin-top: .5rem; }
+.status-waiting-for-native-retry, .status-queued, .status-needs-attention, .status-stopped, .status-manual-handling, .status-stale-event, .status-rejected { color: var(--warning); background: var(--warning-soft); }
+.status-ready-for-review, .status-triaged, .status-skipped { color: var(--accent); background: var(--accent-soft); }
+.status-processing { color: var(--accent); background: var(--accent-soft); }
+.disclosure > summary { color: #4b4c49; font-weight: 600; }
 .incident-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; margin-bottom: .8rem; }
 .incident-title-group h2 { margin: 0; font-size: 1.65rem; letter-spacing: -.035em; }
 .task-title { margin: .12rem 0 0; color: #4f514f; font-size: 1.05rem; }
@@ -167,8 +172,8 @@ dialog p { color: #555752; }
   .topbar { align-items: flex-start; padding: .85rem 1rem; }
   .topbar-actions { flex-wrap: wrap; gap: .45rem; }
   .connection { display: none; }
-  .tabs { gap: 0; padding: 0 .5rem; }
-  .tab { flex: 1 1 30%; padding: .5rem .25rem; font-size: .8rem; }
+  .tabs { gap: 0; padding: 0 .5rem; overflow-x: auto; }
+  .tab { flex: 0 0 auto; padding: .5rem .55rem; font-size: .8rem; }
   .tab span { display: block; margin: 0; }
   .overview { padding-right: 1rem; padding-left: 1rem; }
   .workspace { grid-template-columns: minmax(0, 1fr); min-height: auto; }

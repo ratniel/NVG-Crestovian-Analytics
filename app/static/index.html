@@ -38,7 +38,8 @@
   <p id="message" class="notice" role="status" hidden></p>
 
   <nav class="tabs" role="tablist" aria-label="Incident status">
-    <button id="tab-unapproved" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-workspace" tabindex="0" data-tab="unapproved">Unapproved <span id="count-unapproved">0</span></button>
+    <button id="tab-awaiting-triage" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-workspace" tabindex="0" data-tab="awaiting-triage">Awaiting triage <span id="count-awaiting-triage">0</span></button>
+    <button id="tab-triaged" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-workspace" tabindex="-1" data-tab="triaged">Triaged <span id="count-triaged">0</span></button>
     <button id="tab-approved" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-workspace" tabindex="-1" data-tab="approved">Approved <span id="count-approved">0</span></button>
     <button id="tab-confirmed" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-workspace" tabindex="-1" data-tab="confirmed">Confirmed resolutions <span id="count-confirmed">0</span></button>
   </nav>
@@ -47,16 +48,12 @@
     <p id="budget">UTC model budget unavailable</p>
   </section>
 
-  <section id="panel-workspace" class="workspace" role="tabpanel" aria-labelledby="tab-unapproved">
+  <section id="panel-workspace" class="workspace" role="tabpanel" aria-labelledby="tab-awaiting-triage">
     <aside class="incident-rail" aria-labelledby="incidents-heading">
-      <div class="section-heading"><h2 id="incidents-heading">Unapproved</h2><span id="incident-count" class="muted">0</span></div>
+      <div class="section-heading"><h2 id="incidents-heading">Awaiting triage</h2><span id="incident-count" class="muted">0</span></div>
       <label id="search-label" class="search-label" for="incident-search">Search pipeline or incident ID</label>
       <input id="incident-search" class="search" type="search" autocomplete="off" placeholder="Search incidents" aria-controls="incident-list">
-      <nav id="incident-list" class="incident-list" aria-label="Unapproved incidents"><p class="empty">Loading incidents…</p></nav>
-      <details id="outcome-history" class="outcome-history">
-        <summary>Outcome history <span id="count-outcomes">0</span></summary>
-        <nav id="outcomes-list" class="incident-list" aria-label="Skipped, manual, and escalated outcomes"></nav>
-      </details>
+      <nav id="incident-list" class="incident-list" aria-label="Awaiting triage incidents"><p class="empty">Loading incidents…</p></nav>
     </aside>
     <main id="incident-detail" class="detail" tabindex="-1">
       <p id="empty-selection" class="empty">Select an incident to inspect its current state.</p>
