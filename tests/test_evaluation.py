@@ -52,9 +52,11 @@ def test_offline_evaluator_uses_mock_assessment_and_keeps_policy_result(worker):
 
     result = evaluate_case(case, worker)
 
-    assert result['status'] == 'passed'
+    assert result['status'] == 'passed', json.dumps(result)
     assert result['action'] == 'escalate'
     assert result['investigation_status'] == 'completed'
+    assert result['investigation_id']
     assert result['assessment_id']
+    assert result['call_id']
     assert result['model_requests'] == 2
     assert result['operations'] == 0

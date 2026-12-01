@@ -118,7 +118,9 @@ def evaluate_case(case, worker, *, model=False, settings=None):
     }
     if not model:
         result['investigation_status'] = decision.get('investigation_status')
+        result['investigation_id'] = decision.get('investigation_id')
         result['assessment_id'] = decision.get('assessment_id')
+        result['call_id'] = decision.get('call_id')
     if model:
         valid = bool(calls) and decision.get('missing_evidence') != ['validated agent assessment']
         result['status'] = 'passed' if passed and valid else 'failed'
@@ -128,8 +130,6 @@ def evaluate_case(case, worker, *, model=False, settings=None):
             result['status'] = 'no_valid_model_assessment'
         result['incident_id'] = incident_id
         result['calls'] = calls
-    elif calls:
-        result['status'] = 'failed'
     return result
 
 
