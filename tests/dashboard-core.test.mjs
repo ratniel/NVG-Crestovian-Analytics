@@ -113,3 +113,9 @@ test("a resolution plan takes precedence over an earlier triage escalation", () 
   assert.equal(incidentTab(item), "unapproved");
   assert.equal(incidentTab({...item, status: "executing", selected_plan: {status: "executing"}}), "approved");
 });
+
+
+test("an explicitly selected history incident survives polling in a main tab", () => {
+  const items = [incident("new", "queued", "2026-12-01T10:12:00Z"), incident("history", "escalated", "2026-12-01T10:00:00Z")];
+  assert.equal(selectedIncidentId("history", items, "unapproved"), "history");
+});

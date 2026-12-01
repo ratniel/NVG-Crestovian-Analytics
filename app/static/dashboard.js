@@ -407,7 +407,7 @@ function renderIncident(incident) {
   byId("selected-incident").hidden = false;
   const target = incident.target ?? {};
   const latestEvent = eventTimestamp(incident);
-  byId("incident-title").textContent = target.dag_id ?? incident.pipeline_id ?? "Incident";
+  byId("incident-title").textContent = target.dag_id ?? latestEvent.pipeline_id ?? incident.pipeline_id ?? "Pipeline event";
   byId("incident-task").textContent = target.task_id ? `${target.task_id} · ${label(incident.status)}` : label(incident.status);
   byId("incident-id").textContent = incident.incident_id;
   byId("incident-status").textContent = label(incident.status);
@@ -420,7 +420,7 @@ function renderIncident(incident) {
     fragment.append(targetView(target));
     const snapshot = latestEvent.metadata?.snapshot ?? incident.snapshot;
     if (snapshot) fragment.append(fieldsView([["Live task state", snapshot.state], ["Native retry pending", display(snapshot.native_retry_pending)], ["Retries remaining", display(snapshot.retries_remaining)], ["State observed", snapshot.observed_at ?? "Unknown"]]));
-    fragment.append(fieldsView([["Original event status", latestEvent.status], ["Original event time", latestEvent.timestamp], ["Reported retry count", latestEvent.retry_count ?? "Unknown"], ["Pipeline", incident.pipeline_id ?? "Unknown"]]));
+    fragment.append(fieldsView([["Original event status", latestEvent.status], ["Original event time", latestEvent.timestamp], ["Reported retry count", latestEvent.retry_count ?? "Unknown"], ["Pipeline", incident.pipeline_id ?? latestEvent.pipeline_id ?? "Unknown"]]));
   });
   updateSection("triage", incident.triage, (fragment) => renderAssessment(fragment, "Triage", incident.triage, 3, { empty: "Triage has not produced a stored assessment." }));
   const plan = latestPlan(incident.plans);
