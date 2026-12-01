@@ -55,7 +55,10 @@ The final investigation completed after context compaction.
 ## Checks
 
 - Python suite: 199 passed.
-- Dashboard tests: 9 passed.
+- Dashboard tests: 10 passed.
+- Pending plans stay in Unapproved after an earlier triage escalation.
+- Selected Outcome history incidents stay selected during polling.
+- Pipeline IDs replace the generic title when no exact task target exists.
 - Offline policy cases: 9 passed.
 - Offline operation-stage checks: 8 passed.
 - Application image builds and service readiness: passed.
