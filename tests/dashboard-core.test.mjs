@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { filterIncidents, incidentTab, reviewActions, selectedIncidentId, sortIncidentsNewestFirst } from "../app/static/dashboard-core.mjs";
+import { incidentPipelineName, filterIncidents, incidentTab, reviewActions, selectedIncidentId, sortIncidentsNewestFirst } from "../app/static/dashboard-core.mjs";
 
 const incident = (incident_id, status, timestamp, overrides = {}) => ({
   incident_id,
@@ -118,4 +118,12 @@ test("a resolution plan takes precedence over an earlier triage escalation", () 
 test("an explicitly selected history incident survives polling in a main tab", () => {
   const items = [incident("new", "queued", "2026-12-01T10:12:00Z"), incident("history", "escalated", "2026-12-01T10:00:00Z")];
   assert.equal(selectedIncidentId("history", items, "unapproved"), "history");
+});
+
+
+test("summary and detail use the same pipeline name for sample events", () => {
+  assert.equal(incidentPipelineName({incident_id: "uuid", latest_event: {pipeline_id: "pl_crm_sync"}}), "pl_crm_sync");
+  assert.equal(incidentPipelineName({incident_id: "uuid", events: [{pipeline_id: "pl_crm_sync"}]}), "pl_crm_sync");
+  assert.equal(incidentPipelineName({target: {dag_id: "web_analytics"}}), "web_analytics");
+  assert.equal(filterIncidents([{incident_id: "uuid", status: "assessed", latest_event: {pipeline_id: "pl_crm_sync"}}], "unapproved", "pl_crm_sync").length, 1);
 });

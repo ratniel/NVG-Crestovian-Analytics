@@ -1,4 +1,4 @@
-import { filterIncidents, incidentTab, reviewActions, selectedIncidentId } from "./dashboard-core.mjs";
+import { incidentPipelineName, filterIncidents, incidentTab, reviewActions, selectedIncidentId } from "./dashboard-core.mjs";
 
 const byId = (id) => document.getElementById(id);
 const state = { selectedId: null, incident: null, incidents: [], tab: "unapproved", loading: false, busy: false, progressStatus: null, detailKey: 0 };
@@ -149,7 +149,7 @@ function renderIncidentList(incidents) {
     const status = incident.status === "queued" || !changed ? "NEW" : `UPDATED${severity ? ` · ${label(severity).toUpperCase()}` : ""}`;
     const meta = node("span", undefined, "incident-meta");
     meta.append(node("span", rowTime(incident)), node("span", status, `badge ${statusClass(incident.status)}`));
-    button.append(node("span", `${target.dag_id ?? incident.incident_id} · ${target.task_id ?? "Pipeline event"}`, "incident-name"), meta, node("span", rowError(incident), "incident-error"));
+    button.append(node("span", `${incidentPipelineName(incident)} · ${target.task_id ?? "Pipeline event"}`, "incident-name"), meta, node("span", rowError(incident), "incident-error"));
     button.addEventListener("click", () => selectIncident(incident.incident_id).catch(() => {}));
     container.append(button);
   }
@@ -167,7 +167,7 @@ function renderOutcomeList(incidents) {
     button.type = "button";
     button.dataset.incidentId = incident.incident_id;
     button.setAttribute("aria-current", String(incident.incident_id === state.selectedId));
-    button.append(node("span", `${target.dag_id ?? incident.incident_id} · ${target.task_id ?? "Pipeline event"}`, "incident-name"), node("span", `${label(incident.status)} · ${rowTime(incident)}`, "incident-meta"));
+    button.append(node("span", `${incidentPipelineName(incident)} · ${target.task_id ?? "Pipeline event"}`, "incident-name"), node("span", `${label(incident.status)} · ${rowTime(incident)}`, "incident-meta"));
     button.addEventListener("click", () => selectIncident(incident.incident_id).catch(() => {}));
     container.append(button);
   }
@@ -407,7 +407,7 @@ function renderIncident(incident) {
   byId("selected-incident").hidden = false;
   const target = incident.target ?? {};
   const latestEvent = eventTimestamp(incident);
-  byId("incident-title").textContent = target.dag_id ?? latestEvent.pipeline_id ?? incident.pipeline_id ?? "Pipeline event";
+  byId("incident-title").textContent = incidentPipelineName(incident);
   byId("incident-task").textContent = target.task_id ? `${target.task_id} · ${label(incident.status)}` : label(incident.status);
   byId("incident-id").textContent = incident.incident_id;
   byId("incident-status").textContent = label(incident.status);

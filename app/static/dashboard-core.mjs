@@ -25,6 +25,12 @@ function latestTimestamp(incident) {
   return Number.isFinite(fallback) ? fallback : 0;
 }
 
+export function incidentPipelineName(incident) {
+  return incident?.target?.dag_id ?? incident?.pipeline_id
+    ?? incident?.latest_event?.pipeline_id ?? values(incident, "events").at(-1)?.pipeline_id
+    ?? "Pipeline event";
+}
+
 export function sortIncidentsNewestFirst(incidents) {
   return incidents
     .map((incident, index) => ({ incident, index, timestamp: latestTimestamp(incident) }))
@@ -60,7 +66,7 @@ export function filterIncidents(incidents, tab, search = "") {
     if (incidentTab(incident) !== tab) return false;
     if (!query) return true;
     const target = incident.target ?? {};
-    const searchable = [incident.incident_id, target.dag_id, target.task_id]
+    const searchable = [incident.incident_id, incidentPipelineName(incident), target.task_id]
       .filter((value) => typeof value === "string")
       .join(" ")
       .toLocaleLowerCase();
