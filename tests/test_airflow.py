@@ -263,3 +263,36 @@ async def test_web_evidence_cannot_be_read_for_an_unrelated_pipeline(kind):
     assert result["available"] is False
     assert reads == []
     assert "not permitted" in result["missing_evidence"][0]
+
+
+def test_task_definitions_do_not_send_unsupported_pagination():
+    def respond(request):
+        if "limit" in request.url.params:
+            return httpx.Response(400, json={"detail": "Extra query parameter limit"})
+        return httpx.Response(200, json={"tasks": [{"task_id": "aggregate_metrics", "retries": 3, "downstream_task_ids": []}], "total_entries": 1})
+    assert adapter(respond).task_definitions(target())[0]["retries"] == 3
+
+
+@pytest.mark.asyncio
+async def test_airflow_log_chunks_are_requested_as_json_and_keep_real_lines():
+    def respond(request):
+        if request.headers.get("accept") != "application/json":
+            return httpx.Response(200, text="plain text")
+        return httpx.Response(200, json={"content": repr([("worker", "line0\nline1\nline2\nline3\nline4")])})
+    result = await adapter(respond).inspect("logs", target(), options={"line_count": 3})
+    segment = result["data"]["segments"][0]
+    assert segment["available"] is True
+    assert segment["lines"] == ["line2", "line3", "line4"]
+    assert segment["next_cursor"] == 3
+
+
+def test_task_definitions_accept_integral_airflow_retry_numbers():
+    backend = adapter(lambda request: httpx.Response(200, json={"tasks": [{"task_id": "aggregate_metrics", "retries": 3.0, "downstream_task_ids": []}], "total_entries": 1}))
+    assert backend.task_definitions(target())[0]["retries"] == 3
+
+
+@pytest.mark.parametrize("retries", [True, 1.5, -1, "3"])
+def test_task_definitions_reject_invalid_retry_counts(retries):
+    backend = adapter(lambda request: httpx.Response(200, json={"tasks": [{"task_id": "aggregate_metrics", "retries": retries, "downstream_task_ids": []}], "total_entries": 1}))
+    with pytest.raises(AirflowEvidenceError):
+        backend.task_definitions(target())

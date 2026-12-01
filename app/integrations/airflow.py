@@ -1,4 +1,5 @@
 """Bounded Airflow reads and explicitly approved operation requests."""
+import ast
 import hashlib
 import json
 import os
@@ -65,7 +66,7 @@ class AirflowAdapter:
 
     def _read(self, path, params=None, absent=False, byte_limit=262144, sanitize=True):
         try:
-            with self.client.stream('GET', path, params=params) as response:
+            with self.client.stream('GET', path, params=params, headers={'Accept': 'application/json'}) as response:
                 if absent and response.status_code == 404:
                     return None
                 response.raise_for_status()
@@ -83,11 +84,12 @@ class AirflowAdapter:
         except (httpx.HTTPError, ValueError):
             raise AirflowEvidenceError('Airflow evidence is unavailable or invalid') from None
 
-    def _collection(self, path, key, params=None):
-        document = self._read(path, {'limit': 100, **(params or {})})
+    def _collection(self, path, key, params=None, *, paginated=True):
+        parameters = {'limit': 100, **(params or {})} if paginated else params
+        document = self._read(path, parameters)
         rows = document.get(key)
         total = document.get('total_entries')
-        if not isinstance(rows, list) or type(total) is not int or total != len(rows):
+        if not isinstance(rows, list) or len(rows) > 100 or type(total) is not int or total != len(rows):
             raise AirflowEvidenceError('The bounded Airflow collection is incomplete')
         if any(not isinstance(row, dict) for row in rows):
             raise AirflowEvidenceError('Invalid Airflow collection')
@@ -161,9 +163,12 @@ class AirflowAdapter:
 
     def task_definitions(self, target):
         self._check_target(target)
-        rows = self._collection(f'dags/{component(target.dag_id)}/tasks', 'tasks')
+        rows = self._collection(f'dags/{component(target.dag_id)}/tasks', 'tasks', paginated=False)
         for row in rows:
-            if not isinstance(row.get('task_id'), str) or type(row.get('retries')) is not int or not isinstance(row.get('downstream_task_ids'), list) or any(not isinstance(value, str) for value in row['downstream_task_ids']):
+            retries = row.get('retries')
+            if type(retries) is float and retries.is_integer():
+                row['retries'] = int(retries)
+            if not isinstance(row.get('task_id'), str) or type(row.get('retries')) is not int or row['retries'] < 0 or not isinstance(row.get('downstream_task_ids'), list) or any(not isinstance(value, str) for value in row['downstream_task_ids']):
                 raise AirflowEvidenceError('Live task definitions are incomplete')
         if len({row['task_id'] for row in rows}) != len(rows):
             raise AirflowEvidenceError('Duplicate task definitions')
@@ -179,6 +184,15 @@ class AirflowAdapter:
         content = document.get('content')
         if not isinstance(content, str):
             raise AirflowEvidenceError('The task log is invalid')
+        # Airflow 2 returns local log chunks as a Python literal inside JSON.
+        if content.startswith('[('):
+            try:
+                chunks = ast.literal_eval(content)
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                raise AirflowEvidenceError('The task log chunks are invalid') from None
+            if not isinstance(chunks, list) or any(not isinstance(chunk, tuple) or len(chunk) != 2 or not isinstance(chunk[1], str) for chunk in chunks):
+                raise AirflowEvidenceError('The task log chunks are invalid')
+            content = '\n'.join(chunk[1] for chunk in chunks)
         return {'content': self._safe_document(content[-16000:]), 'truncated': len(content) > 16000, 'attempt': target.observed_try_number}
 
     def run_history(self, target):
